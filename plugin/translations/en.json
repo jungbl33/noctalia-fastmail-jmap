@@ -1,0 +1,14 @@
+{
+  "settings.account.label": "Account",
+  "settings.account.description": "Display account address for logs, tooltips, and inbox panel.",
+  "settings.session_url.label": "JMAP Session URL",
+  "settings.session_url.description": "HTTPS URL of the JMAP session endpoint.",
+  "settings.token_file.label": "API token file",
+  "settings.token_file.description": "Path to a file containing the Fastmail JMAP API token (recommended: read-only agenix secret).",
+  "settings.poll_fallback_seconds.label": "Fallback sync interval (seconds)",
+  "settings.poll_fallback_seconds.description": "Safety poll interval even while SSE push is connected.",
+  "settings.max_notifications_per_sync.label": "Max notifications per sync",
+  "settings.max_notifications_per_sync.description": "Maximum toasts per catch-up sync, including the overflow summary.",
+  "settings.open_command.label": "Open mail command",
+  "settings.open_command.description": "Command invoked to open aerc (optionally receiving a JMAP email ID via :view-uid)."
+}
