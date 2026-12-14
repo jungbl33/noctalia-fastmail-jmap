@@ -5,6 +5,7 @@ local M = {}
 local STATE_VERSION = 1
 local MAX_NOTIFIED_IDS = 500
 local MAX_SCAN_PAGES = 20
+local EMAIL_GET_BATCH_SIZE = 100
 local MAX_BODY_CACHE = 12
 local MAX_FOLLOW_UP_SYNCS = 10
 local HTTP_TIMEOUT_MS = 60000
@@ -12,11 +13,16 @@ local SSE_PING_SECONDS = 300
 local SSE_IDLE_MS = (SSE_PING_SECONDS + 60) * 1000
 local BACKOFF_SECONDS = { 2, 5, 15, 30, 60 }
 
-local DEFAULT_SESSION_URL = "https://api.fastmail.com/jmap/session"
-local DEFAULT_TOKEN_FILE = "/run/agenix/fastmail-jmap-notify"
-local DEFAULT_POLL_FALLBACK_SECONDS = 300
-local DEFAULT_POLL_FALLBACK_MS = DEFAULT_POLL_FALLBACK_SECONDS * 1000
-local DEFAULT_MAX_NOTIFICATIONS_PER_SYNC = 25
+local function applyAuth(req, headers, auth)
+	if auth.mode == "basic" then
+		req.basic_username = auth.username
+		req.basic_password = auth.token
+	else
+		table.insert(headers, "Authorization: Bearer " .. auth.token)
+	end
+	req.headers = headers
+	return req
+end
 
 local function createStateStore(host, log, protocol)
 	local state = {
@@ -66,7 +72,7 @@ local function createStateStore(host, log, protocol)
 			inboxId = state.inboxId,
 			emailState = state.emailState,
 		}
-		-- Omit an empty list so Luau's JSON encoder never serializes `{}` as a JSON object.
+		-- Omit an empty list so Noctalia's JSON encoder never serializes `{}` as a JSON object.
 		if #state.notifiedIds > 0 then
 			payload.notifiedIds = state.notifiedIds
 		end
@@ -139,8 +145,19 @@ local function createStateStore(host, log, protocol)
 		return state.inboxId
 	end
 
+	function store.setInboxId(inboxId)
+		if state.inboxId ~= inboxId then
+			state.inboxId = inboxId
+			dirty = true
+		end
+	end
+
 	function store.getEmailState()
 		return state.emailState
+	end
+
+	function store.hasNotified(id)
+		return state.notifiedSet[id] == true
 	end
 
 	function store.filterUnnotified(emails, inboxId)
@@ -182,16 +199,8 @@ local function createStateStore(host, log, protocol)
 		end
 	end
 
-	function store.stageBootstrap(inboxId, emailState)
-		state.inboxId = inboxId
-		if emailState ~= nil then
-			state.emailState = emailState
-		end
-		dirty = true
-	end
-
 	function store.commitBootstrap(inboxId, emailState)
-		store.stageBootstrap(inboxId, nil)
+		store.setInboxId(inboxId)
 		store.commitSyncState(emailState)
 	end
 
@@ -276,6 +285,10 @@ local function createBodyReader(host, protocol, ensureSession, postJmap, runtime
 			publishBodyError(emailId, "service suspended")
 			return
 		end
+		if runtime.configStatus ~= nil then
+			publishBodyError(emailId, runtime.configDetail or "plugin not configured")
+			return
+		end
 
 		if cache[emailId] ~= nil then
 			publishBody(cache[emailId])
@@ -347,21 +360,16 @@ local function createSseStream(host, protocol, callbacks)
 		end
 	end
 
-	function stream.open(url, token, accountId)
-		if activeStream ~= nil or type(token) ~= "string" or token == "" then
+	function stream.open(url, auth, accountId)
+		if activeStream ~= nil or type(auth) ~= "table" or type(auth.token) ~= "string" or auth.token == "" then
 			return
 		end
 		local conn = { handle = nil, lastActivity = host.nowMs() }
 		activeStream = conn
 		local feedSseLine = protocol.createSseFrameParser()
 
-		local handle = host.httpStream({
-			url = url,
-			headers = {
-				"Accept: text/event-stream",
-				"Authorization: Bearer " .. token,
-			},
-		}, function(rawLine)
+		local req = applyAuth({ url = url }, { "Accept: text/event-stream" }, auth)
+		local handle = host.httpStream(req, function(rawLine)
 			if activeStream ~= conn then
 				return
 			end
@@ -371,12 +379,8 @@ local function createSseStream(host, protocol, callbacks)
 				callbacks.onHealthy()
 			end
 			if frame ~= nil then
-				local nextEmailState = protocol.parseSseStateChange(
-					frame.eventType,
-					frame.rawData,
-					accountId,
-					host.json.decode
-				)
+				local nextEmailState =
+					protocol.parseSseStateChange(frame.eventType, frame.rawData, accountId, host.json.decode)
 				if nextEmailState ~= nil then
 					callbacks.onStateChange(nextEmailState)
 				end
@@ -389,6 +393,8 @@ local function createSseStream(host, protocol, callbacks)
 			local status = (type(result) == "table" and result.status) or 0
 			if status == 401 or status == 403 then
 				callbacks.onAuthRejected(status)
+			elseif status == 404 or status == 405 or status == 501 then
+				callbacks.onUnsupported(status)
 			else
 				callbacks.onClosed("sse closed (status=" .. tostring(status) .. ")")
 			end
@@ -417,16 +423,23 @@ function M.createService(host, protocol)
 	local h = host
 
 	local cfg = {
-		account = protocol.DEFAULT_ACCOUNT,
-		sessionUrl = DEFAULT_SESSION_URL,
-		tokenFile = DEFAULT_TOKEN_FILE,
-		pollFallbackMs = DEFAULT_POLL_FALLBACK_MS,
-		maxNotificationsPerSync = DEFAULT_MAX_NOTIFICATIONS_PER_SYNC,
+		sessionUrl = "",
+		authMode = "bearer",
+		username = "",
+		apiToken = "",
+		tokenFile = "",
+		accountLabel = "",
+		pollFallbackMs = protocol.DEFAULT_POLL_FALLBACK_SECONDS * 1000,
+		maxNotificationsPerSync = protocol.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC,
 	}
 
 	local runtime = {
 		token = nil,
 		session = nil,
+		configStatus = nil,
+		configDetail = "",
+		lastError = "",
+		sseUnsupported = false,
 		-- phase: "active" | "suspended" | "resuming"
 		phase = "active",
 		-- syncState: "idle" | "running" | "running_with_pending"
@@ -440,19 +453,36 @@ function M.createService(host, protocol)
 		syncDeadlineMs = 0,
 		sessionWaiters = nil,
 		continueSync = nil,
+		lastOpenRequestAt = 0,
 	}
 
 	local lastPublished = {}
 
 	local function log(msg)
-		h.log("[fastmail-jmap] " .. msg)
+		h.log(protocol.LOG_PREFIX .. msg)
 	end
 
 	local stateStore = createStateStore(h, log, protocol)
 
+	local function displayAccount()
+		if cfg.accountLabel ~= "" then
+			return cfg.accountLabel
+		end
+		if runtime.session ~= nil and type(runtime.session.accountName) == "string" and runtime.session.accountName ~= "" then
+			return runtime.session.accountName
+		end
+		if cfg.authMode == "basic" and cfg.username ~= "" then
+			return cfg.username
+		end
+		return ""
+	end
+
 	local function computeStatus()
 		if runtime.phase == "suspended" then
 			return "suspended"
+		end
+		if runtime.configStatus ~= nil then
+			return runtime.configStatus
 		end
 		if runtime.syncRetry.step > 0 or runtime.sseRetry.step > 0 then
 			return "retrying"
@@ -477,19 +507,17 @@ function M.createService(host, protocol)
 		if not h.state or not h.state.set then
 			return
 		end
+		local detail = runtime.configDetail ~= "" and runtime.configDetail or runtime.lastError
 		setPublished("status", computeStatus())
-		setPublished("account", cfg.account)
+		setPublished("status_detail", detail)
+		setPublished("account", displayAccount())
 		setPublished("inbox", runtime.inbox)
 	end
 
 	local function readConfig()
-		local function strCfg(key, fallback)
-			return protocol.nonEmptyString(protocol.trim(h.getConfig(key))) or fallback
-		end
-		local function intCfg(key, fallback, minVal, maxVal)
-			local v = h.getConfig(key)
-			if type(v) == "number" then
-				local n = math.floor(v)
+		local function intVal(raw, fallback, minVal, maxVal)
+			if type(raw) == "number" then
+				local n = math.floor(raw)
 				if n < minVal then
 					return minVal
 				end
@@ -500,16 +528,47 @@ function M.createService(host, protocol)
 			end
 			return fallback
 		end
-		cfg.account = strCfg("account", protocol.DEFAULT_ACCOUNT)
-		cfg.sessionUrl = strCfg("session_url", DEFAULT_SESSION_URL)
-		cfg.tokenFile = strCfg("token_file", DEFAULT_TOKEN_FILE)
-		cfg.pollFallbackMs = intCfg("poll_fallback_seconds", DEFAULT_POLL_FALLBACK_SECONDS, 30, 3600) * 1000
-		cfg.maxNotificationsPerSync = intCfg(
-			"max_notifications_per_sync",
-			DEFAULT_MAX_NOTIFICATIONS_PER_SYNC,
+
+		cfg.sessionUrl = protocol.trim(h.getConfig("session_url"))
+		local rawAuthMode = string.lower(protocol.trim(h.getConfig("auth_mode")))
+		cfg.authMode = rawAuthMode == "basic" and "basic" or "bearer"
+		cfg.username = protocol.trim(h.getConfig("username"))
+		cfg.apiToken = protocol.trim(h.getConfig("api_token"))
+		cfg.tokenFile = protocol.trim(h.getConfig("token_file"))
+		cfg.accountLabel = protocol.trim(h.getConfig("account_label"))
+		cfg.pollFallbackMs = intVal(
+			h.getConfig("poll_fallback_seconds"),
+			protocol.DEFAULT_POLL_FALLBACK_SECONDS,
+			30,
+			3600
+		) * 1000
+		cfg.maxNotificationsPerSync = intVal(
+			h.getConfig("max_notifications_per_sync"),
+			protocol.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC,
 			1,
 			100
 		)
+
+		if cfg.sessionUrl == "" then
+			runtime.configStatus = "unconfigured"
+			runtime.configDetail = "Set JMAP session URL in settings"
+		elseif not protocol.isHttpsUrl(cfg.sessionUrl) then
+			runtime.configStatus = "invalid_config"
+			runtime.configDetail = "JMAP session URL must be a valid https:// URL"
+		elseif cfg.authMode == "basic" and cfg.username == "" then
+			runtime.configStatus = "unconfigured"
+			runtime.configDetail = "Set username for HTTP Basic authentication"
+		elseif cfg.tokenFile == "" and cfg.apiToken == "" then
+			runtime.configStatus = "unconfigured"
+			runtime.configDetail = "Set API token or token file in settings"
+		else
+			runtime.configStatus = nil
+			runtime.configDetail = ""
+		end
+	end
+
+	local function currentAuth()
+		return { mode = cfg.authMode, username = cfg.username, token = runtime.token }
 	end
 
 	local function resetRetry(retryState)
@@ -526,6 +585,7 @@ function M.createService(host, protocol)
 
 	local function scheduleSyncRetry(reason)
 		local delaySec = advanceBackoff(runtime.syncRetry)
+		runtime.lastError = tostring(reason or "sync failed")
 		if runtime.phase == "resuming" then
 			runtime.phase = "active"
 		end
@@ -566,13 +626,14 @@ function M.createService(host, protocol)
 		bumpOpEpoch(nil)
 		runtime.token = nil
 		runtime.session = nil
+		runtime.sseUnsupported = false
 		resetRetry(runtime.sseRetry)
 		resetAccountView(reason)
 	end
 
 	local function handleAuthRejected(reason)
 		invalidateAuth(reason)
-		if runtime.phase ~= "suspended" then
+		if runtime.phase ~= "suspended" and runtime.configStatus == nil then
 			scheduleSyncRetry(reason)
 		end
 	end
@@ -590,7 +651,13 @@ function M.createService(host, protocol)
 			end
 		end,
 		onAuthRejected = function(status)
-			handleAuthRejected("sse auth rejected (" .. tostring(status) .. ")")
+			handleAuthRejected("Authentication rejected (" .. tostring(status) .. ") — check credentials in settings")
+		end,
+		onUnsupported = function(status)
+			runtime.sseUnsupported = true
+			resetRetry(runtime.sseRetry)
+			publishUiState()
+			log("SSE push unsupported by server (" .. tostring(status) .. "); using polling")
 		end,
 		onClosed = function(reason)
 			scheduleSseRetry(reason)
@@ -613,9 +680,17 @@ function M.createService(host, protocol)
 
 	local function openStreamIfReady()
 		local epoch = runtime.opEpoch
-		if runtime.phase ~= "suspended" and runtime.token and runtime.session
-			and not sseStream.isActive() and runtime.sseRetry.nextAtMs == 0 then
-			sseStream.open(runtime.session.eventSourceUrl, runtime.token, runtime.session.accountId)
+		if
+			runtime.phase ~= "suspended"
+			and runtime.configStatus == nil
+			and not runtime.sseUnsupported
+			and runtime.token
+			and runtime.session
+			and runtime.session.eventSourceUrl ~= nil
+			and not sseStream.isActive()
+			and runtime.sseRetry.nextAtMs == 0
+		then
+			sseStream.open(runtime.session.eventSourceUrl, currentAuth(), runtime.session.accountId)
 		end
 		-- Stream startup can synchronously reject auth or suspend the service.
 		return runtime.opEpoch == epoch and runtime.phase ~= "suspended"
@@ -624,6 +699,7 @@ function M.createService(host, protocol)
 	local function finishSyncSuccess()
 		local wantFollowUp = runtime.syncState == "running_with_pending"
 		runtime.syncState = "idle"
+		runtime.lastError = ""
 		if runtime.phase == "resuming" then
 			runtime.phase = "active"
 		end
@@ -668,11 +744,19 @@ function M.createService(host, protocol)
 			end
 			if res.status == 401 or res.status == 403 then
 				-- Auth rejection handles invalidation, body error publishing, and retry scheduling once.
-				handleAuthRejected("auth rejected (" .. tostring(res.status) .. ")")
+				handleAuthRejected("Authentication rejected (" .. tostring(res.status) .. ") — check credentials in settings")
+				return
+			end
+			if res.status == 301 or res.status == 302 or res.status == 303 or res.status == 307 or res.status == 308 then
+				onDone(false, nil, "Server redirected (" .. tostring(res.status) .. ") — use the direct JMAP session URL")
+				return
+			end
+			if res.status == 404 then
+				onDone(false, nil, "Endpoint not found (404) — check JMAP session URL")
 				return
 			end
 			if res.status < 200 or res.status >= 300 then
-				onDone(false, nil, "http status " .. tostring(res.status))
+				onDone(false, nil, "HTTP " .. tostring(res.status))
 				return
 			end
 			local decoded, decErr = h.json.decode(res.body)
@@ -699,16 +783,15 @@ function M.createService(host, protocol)
 			onResult(false, nil, "encode error: " .. tostring(err))
 			return
 		end
-		requestJson({
+		local req = applyAuth({
 			url = runtime.session.apiUrl,
 			method = "POST",
-			headers = {
-				"Authorization: Bearer " .. runtime.token,
-				"Accept: application/json",
-				"Content-Type: application/json",
-			},
 			body = body,
-		}, function(ok, decoded, reqErr)
+		}, {
+			"Accept: application/json",
+			"Content-Type: application/json",
+		}, currentAuth())
+		requestJson(req, function(ok, decoded, reqErr)
 			if not ok then
 				onResult(false, nil, reqErr)
 				return
@@ -729,40 +812,35 @@ function M.createService(host, protocol)
 	end
 
 	local function enqueueAndCommit(accountId, inboxId, emails, newState)
-		local epoch = runtime.opEpoch
 		local pending = stateStore.filterUnnotified(emails, inboxId)
-		local queue = protocol.buildNotificationQueue(pending, cfg.maxNotificationsPerSync, cfg.account)
+		local queue = protocol.buildNotificationQueue(pending, cfg.maxNotificationsPerSync, displayAccount())
+		local hasExternalOpener = protocol.hasOpenCommand(h)
 		for _, item in ipairs(queue) do
 			local single = #item.ids == 1
 			local target = single and ("email:" .. item.ids[1]) or "inbox"
-			local ok, result = pcall(h.notify, item.summary, item.body, {
+			local actionLabel = if not single
+				then "Open inbox"
+				elseif hasExternalOpener then "Open mail"
+				else "Read message"
+			h.notify(item.summary, item.body, {
 				actions = {
-					{ id = "default", label = single and "Open in aerc" or "Open inbox" },
+					{ id = "default", label = actionLabel },
 				},
 				onAction = "onNotificationAction",
 				context = tostring(runtime.inbox.generation) .. ":" .. target,
 			})
-			if runtime.opEpoch ~= epoch then
-				return
-			end
-			if not ok or result == false then
-				stateStore.commitSyncState(nil)
-				finishSyncFailure("notification enqueue failed: " .. tostring(result))
-				return
-			end
 			stateStore.recordEnqueued(accountId, item.ids)
 		end
 		stateStore.commitSyncState(newState)
 		finishSyncSuccess()
 	end
 
-	-- Build one queue for the scan and all changes pages. The cursor stays
-	-- behind the entire batch until Noctalia accepts every notification.
+	-- Query unread IDs first, then fetch Email/get only for the subset actually
+	-- needed (top preview items on bootstrap; preview items + unnotified IDs on fallback).
 	local function runCatchUp(accountId, inboxId)
 		local emails = {}
 		local scanned = false
-		local initialIds
-		local bootstrapBefore
+		local initialIds = nil
 		local visitedStates = {}
 		local fetchChanges
 
@@ -770,20 +848,104 @@ function M.createService(host, protocol)
 			scanned = true
 			emails = {}
 			local firstQuery, before
-			local ids, seen, list = {}, {}, {}
+			local ids, seen = {}, {}
 			local pageCount = 0
 
-			local function fetchPage()
+			local function fetchNeededMetadata()
+				local neededIds, neededSet = {}, {}
+				local previewLimit = math.min(#ids, protocol.MAX_INBOX_ITEMS)
+				for i = 1, previewLimit do
+					local id = ids[i]
+					neededSet[id] = true
+					table.insert(neededIds, id)
+				end
+				if not bootstrap then
+					for i = previewLimit + 1, #ids do
+						local id = ids[i]
+						if not stateStore.hasNotified(id) and not neededSet[id] then
+							neededSet[id] = true
+							table.insert(neededIds, id)
+						end
+					end
+				end
+
+				if #neededIds == 0 then
+					updateUnreadSnapshot({ ids = ids, total = firstQuery.total }, {}, inboxId)
+					if bootstrap then
+						stateStore.suppressHistory(ids, {})
+						stateStore.commitBootstrap(inboxId, before)
+						finishSyncSuccess()
+						return
+					end
+					emails = {}
+					fetchChanges(before, 0)
+					return
+				end
+
+				local fetchedList = {}
+				local lastGetState = nil
+				local batchSize = EMAIL_GET_BATCH_SIZE
+				if runtime.session and type(runtime.session.maxObjectsInGet) == "number" then
+					batchSize = math.max(1, math.min(EMAIL_GET_BATCH_SIZE, runtime.session.maxObjectsInGet))
+				end
+
+				local function fetchBatch(offset)
+					local batch = {}
+					local lastIdx = math.min(offset + batchSize - 1, #neededIds)
+					for i = offset, lastIdx do
+						table.insert(batch, neededIds[i])
+					end
+					postJmap({ protocol.emailsGetCall(accountId, batch) }, function(ok, responses, err)
+						if not ok then
+							finishSyncFailure("unread metadata: " .. tostring(err))
+							return
+						end
+						local result, parseErr = protocol.parseEmailsGetResponse(responses, batch)
+						if parseErr then
+							finishSyncFailure(parseErr)
+							return
+						end
+						lastGetState = result.state
+						for _, email in ipairs(result.list) do
+							table.insert(fetchedList, email)
+						end
+						if lastIdx < #neededIds then
+							fetchBatch(lastIdx + 1)
+							return
+						end
+
+						updateUnreadSnapshot({ ids = ids, total = firstQuery.total }, fetchedList, inboxId)
+						if bootstrap then
+							-- Historical mail is silent. Only changes since the
+							-- pre-scan state may generate a first-run notification.
+							if lastGetState == before then
+								stateStore.suppressHistory(ids, {})
+								stateStore.commitBootstrap(inboxId, before)
+								finishSyncSuccess()
+								return
+							end
+							initialIds = ids
+						else
+							emails = fetchedList
+						end
+						fetchChanges(before, 0)
+					end)
+				end
+
+				fetchBatch(1)
+			end
+
+			local function fetchQueryPage()
 				local position = #ids
-				local limit = math.min(50, MAX_NOTIFIED_IDS - position)
+				local limit = MAX_NOTIFIED_IDS - position
 				pageCount = pageCount + 1
-				local calls = protocol.unreadEmailsFetchCalls(accountId, inboxId, limit, position)
+				local calls = protocol.unreadQueryCalls(accountId, inboxId, limit, position)
 				postJmap(calls, function(ok, responses, err)
 					if not ok then
 						finishSyncFailure("unread scan: " .. tostring(err))
 						return
 					end
-					local query, result, parseErr, anchor = protocol.parseUnreadEmailsResponse(responses, position)
+					local query, parseErr, anchor = protocol.parseUnreadQueryResponse(responses, position)
 					if parseErr then
 						finishSyncFailure(parseErr)
 						return
@@ -802,38 +964,20 @@ function M.createService(host, protocol)
 						seen[id] = true
 						table.insert(ids, id)
 					end
-					for _, email in ipairs(result.list) do
-						table.insert(list, email)
-					end
 					local targetCount = math.min(query.total, MAX_NOTIFIED_IDS)
 					if #ids < targetCount then
 						if pageCount >= MAX_SCAN_PAGES then
 							finishSyncFailure("unread scan page cap reached")
 							return
 						end
-						fetchPage()
+						fetchQueryPage()
 						return
 					end
-
-					updateUnreadSnapshot({ ids = ids, total = query.total }, list, inboxId)
-					if bootstrap then
-						-- Historical mail is silent. Only changes since the
-						-- pre-scan state may generate a first-run notification.
-						if result.state == before then
-							stateStore.suppressHistory(ids, {})
-							stateStore.commitBootstrap(inboxId, before)
-							finishSyncSuccess()
-							return
-						end
-						initialIds = ids
-						bootstrapBefore = before
-					else
-						emails = list
-					end
-					fetchChanges(before, 0)
+					fetchNeededMetadata()
 				end)
 			end
-			fetchPage()
+
+			fetchQueryPage()
 		end
 
 		fetchChanges = function(sinceState, page)
@@ -867,7 +1011,7 @@ function M.createService(host, protocol)
 				if not parsed.hasMoreChanges then
 					if initialIds then
 						stateStore.suppressHistory(initialIds, emails)
-						stateStore.stageBootstrap(inboxId, bootstrapBefore)
+						stateStore.setInboxId(inboxId)
 					end
 					enqueueAndCommit(accountId, inboxId, emails, parsed.newState)
 					return
@@ -924,14 +1068,17 @@ function M.createService(host, protocol)
 	end
 
 	local function loadToken()
-		if type(cfg.tokenFile) ~= "string" or cfg.tokenFile == "" or not h.fileExists(cfg.tokenFile) then
-			return nil
+		if cfg.tokenFile ~= "" then
+			if not h.fileExists(cfg.tokenFile) then
+				return nil
+			end
+			local raw = h.readFile(cfg.tokenFile)
+			if type(raw) ~= "string" then
+				return nil
+			end
+			return protocol.nonEmptyString(protocol.trim(raw))
 		end
-		local raw = h.readFile(cfg.tokenFile)
-		if type(raw) ~= "string" then
-			return nil
-		end
-		return protocol.nonEmptyString(protocol.trim(raw))
+		return protocol.nonEmptyString(cfg.apiToken)
 	end
 
 	local function ensureSession(onReady, onError, isCurrent)
@@ -939,8 +1086,8 @@ function M.createService(host, protocol)
 			onReady()
 			return
 		end
-		if not protocol.isHttpsUrl(cfg.sessionUrl) then
-			onError("invalid HTTPS session URL")
+		if runtime.configStatus ~= nil then
+			onError(runtime.configDetail or "plugin not configured")
 			return
 		end
 		if not stateStore.load() then
@@ -961,20 +1108,22 @@ function M.createService(host, protocol)
 		local waiters = { waiter }
 		runtime.sessionWaiters = waiters
 		local epoch = runtime.opEpoch
-		requestJson({
+		local req = applyAuth({
 			url = cfg.sessionUrl,
 			method = "GET",
-			headers = {
-				"Authorization: Bearer " .. runtime.token,
-				"Accept: application/json",
-			},
-		}, function(ok, decoded, err)
+		}, {
+			"Accept: application/json",
+		}, currentAuth())
+		requestJson(req, function(ok, decoded, err)
 			local session = ok and protocol.parseSession(decoded, SSE_PING_SECONDS)
 			runtime.sessionWaiters = nil
 			if session then
 				runtime.session = session
+				runtime.sseUnsupported = false
 				if stateStore.bindAccount(session.accountId) then
 					resetAccountView("account changed")
+				else
+					publishUiState()
 				end
 			end
 			for _, consumer in ipairs(waiters) do
@@ -993,7 +1142,7 @@ function M.createService(host, protocol)
 
 	requestSync = function()
 		-- A retry from the saved cursor covers every intervening SSE change.
-		if runtime.phase == "suspended" or h.nowMs() < runtime.syncRetry.nextAtMs then
+		if runtime.phase == "suspended" or runtime.configStatus ~= nil or h.nowMs() < runtime.syncRetry.nextAtMs then
 			return
 		end
 		if runtime.syncState ~= "idle" then
@@ -1032,8 +1181,12 @@ function M.createService(host, protocol)
 				end
 				local lastTs = type(lastBodyRequest) == "table" and lastBodyRequest.requestedAt or nil
 				local lastId = type(lastBodyRequest) == "table" and lastBodyRequest.id or nil
-				if val.requestedAt ~= nil and val.requestedAt == lastTs and val.id == lastId
-					and val.generation == lastBodyRequest.generation then
+				if
+					val.requestedAt ~= nil
+					and val.requestedAt == lastTs
+					and val.id == lastId
+					and val.generation == lastBodyRequest.generation
+				then
 					return
 				end
 				lastBodyRequest = val
@@ -1044,7 +1197,7 @@ function M.createService(host, protocol)
 	end
 
 	function controller.update()
-		if runtime.phase == "suspended" then
+		if runtime.phase == "suspended" or runtime.configStatus ~= nil then
 			return
 		end
 		local now = h.nowMs()
@@ -1070,6 +1223,7 @@ function M.createService(host, protocol)
 			-- reject auth (401/403) or suspend, and a slow sync must not queue poll-fallback.
 			if
 				runtime.phase ~= "suspended"
+				and runtime.configStatus == nil
 				and runtime.token ~= nil
 				and runtime.session ~= nil
 				and runtime.syncRetry.nextAtMs == 0
@@ -1084,6 +1238,7 @@ function M.createService(host, protocol)
 
 	function controller.onSuspend()
 		runtime.phase = "suspended"
+		runtime.lastError = ""
 		sseStream.stop()
 		bumpOpEpoch("service suspended")
 		publishUiState()
@@ -1100,10 +1255,21 @@ function M.createService(host, protocol)
 	end
 
 	function controller.onConfigChanged()
-		local prevTokenFile = cfg.tokenFile
 		local prevSessionUrl = cfg.sessionUrl
+		local prevAuthMode = cfg.authMode
+		local prevUsername = cfg.username
+		local prevApiToken = cfg.apiToken
+		local prevTokenFile = cfg.tokenFile
 		readConfig()
-		if prevTokenFile ~= cfg.tokenFile or prevSessionUrl ~= cfg.sessionUrl then
+		runtime.lastError = ""
+		if
+			prevSessionUrl ~= cfg.sessionUrl
+			or prevAuthMode ~= cfg.authMode
+			or prevUsername ~= cfg.username
+			or prevApiToken ~= cfg.apiToken
+			or prevTokenFile ~= cfg.tokenFile
+			or runtime.configStatus ~= nil
+		then
 			invalidateAuth("configuration changed")
 		end
 		resetRetry(runtime.syncRetry)
@@ -1127,13 +1293,34 @@ function M.createService(host, protocol)
 		if generation ~= tostring(runtime.inbox.generation) then
 			return
 		end
-		if target == "inbox" and type(h.togglePanel) == "function" then
-			h.togglePanel(protocol.PANEL_ID)
+		if target == "inbox" then
+			if type(h.togglePanel) == "function" then
+				h.togglePanel(protocol.PANEL_ID)
+			elseif protocol.hasOpenCommand(h) then
+				protocol.openInClient(h, nil)
+			end
 			return
 		end
 		local id = string.match(target, "^email:(.+)$")
-		if (target == "inbox" or id) and not protocol.openInClient(h, id) then
-			log("mail opener refused")
+		if not protocol.isId(id) then
+			return
+		end
+		if protocol.hasOpenCommand(h) then
+			if not protocol.openInClient(h, id) then
+				log("external open command failed")
+			end
+			return
+		end
+		if h.state and h.state.set then
+			runtime.lastOpenRequestAt = math.max(runtime.lastOpenRequestAt + 1, h.nowMs())
+			h.state.set("open_email_request", {
+				id = id,
+				generation = runtime.inbox.generation,
+				requestedAt = runtime.lastOpenRequestAt,
+			})
+		end
+		if type(h.togglePanel) == "function" then
+			h.togglePanel(protocol.PANEL_ID)
 		end
 	end
 

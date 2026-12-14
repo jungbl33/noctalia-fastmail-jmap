@@ -1,0 +1,44 @@
+{
+  "settings": {
+    "session_url": {
+      "label": "JMAP session URL",
+      "description": "Direct HTTPS URL of your JMAP session endpoint (for example, https://api.fastmail.com/jmap/session or https://mail.example.com/jmap/session). Redirects from /.well-known/jmap are not followed."
+    },
+    "auth_mode": {
+      "label": "Authentication",
+      "description": "Bearer token for API/OAuth tokens (Fastmail, Stalwart OAuth), or HTTP Basic for username and app password (Stalwart, Cyrus, Apache James).",
+      "options": {
+        "bearer": "Bearer token",
+        "basic": "HTTP Basic (username + password)"
+      }
+    },
+    "username": {
+      "label": "Username",
+      "description": "Account username or email address for HTTP Basic authentication."
+    },
+    "api_token": {
+      "label": "API token / password",
+      "description": "Bearer API token (read-only Mail scope is enough) or HTTP Basic app password. Ignored when Token file is set."
+    },
+    "token_file": {
+      "label": "Token file",
+      "description": "Optional path to a file containing the API token or password (takes precedence over API token and reloads after auth rotation)."
+    },
+    "account_label": {
+      "label": "Account label",
+      "description": "Optional display name for tooltips, panel header, and summary notifications. Defaults to the JMAP session account name."
+    },
+    "poll_fallback_seconds": {
+      "label": "Fallback sync interval (seconds)",
+      "description": "Sync interval in seconds (also used as the main poll interval if the server does not support SSE push)."
+    },
+    "max_notifications_per_sync": {
+      "label": "Max notifications per sync",
+      "description": "Maximum desktop notifications per catch-up sync, including any overflow summary."
+    },
+    "open_command": {
+      "label": "External open command",
+      "description": "Optional command to open an external mail client or webmail URL (no shell; use {id} for the JMAP email ID). Leave empty to read messages in the panel."
+    }
+  }
+}

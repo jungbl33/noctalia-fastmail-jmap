@@ -1,0 +1,14 @@
+# Noctalia plugin source catalog.
+# Keeps this repository directly usable with `noctalia msg plugins source add <name> git <repo-url>`.
+
+[[plugin]]
+id = "jungbl33/jmap-mail"
+name = "JMAP Mail"
+version = "1.0.0"
+plugin_api = 56
+author = "jungbl33"
+license = "BlueOak-1.0.0"
+icon = "mail"
+description = "JMAP email notifications and unread inbox panel with live SSE push and persistent catch-up."
+tags = ["bar", "panel", "service", "network", "productivity"]
+dependencies = []

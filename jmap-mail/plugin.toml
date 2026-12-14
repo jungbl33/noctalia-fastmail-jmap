@@ -1,0 +1,106 @@
+id = "jungbl33/jmap-mail"
+name = "JMAP Mail"
+version = "1.0.0"
+plugin_api = 56
+author = "jungbl33"
+license = "BlueOak-1.0.0"
+icon = "mail"
+description = "JMAP email notifications and unread inbox panel with live SSE push and persistent catch-up."
+tags = ["bar", "panel", "service", "network", "productivity"]
+dependencies = []
+
+[[setting]]
+key = "session_url"
+type = "string"
+label_key = "settings.session_url.label"
+description_key = "settings.session_url.description"
+default = ""
+
+[[setting]]
+key = "auth_mode"
+type = "select"
+label_key = "settings.auth_mode.label"
+description_key = "settings.auth_mode.description"
+default = "bearer"
+options = [
+  { value = "bearer", label_key = "settings.auth_mode.options.bearer" },
+  { value = "basic", label_key = "settings.auth_mode.options.basic" },
+]
+
+[[setting]]
+key = "username"
+type = "string"
+label_key = "settings.username.label"
+description_key = "settings.username.description"
+default = ""
+visible_when = { key = "auth_mode", values = ["basic"] }
+
+[[setting]]
+key = "api_token"
+type = "string"
+secret = true
+label_key = "settings.api_token.label"
+description_key = "settings.api_token.description"
+default = ""
+
+[[setting]]
+key = "token_file"
+type = "file"
+advanced = true
+label_key = "settings.token_file.label"
+description_key = "settings.token_file.description"
+default = ""
+
+[[setting]]
+key = "account_label"
+type = "string"
+label_key = "settings.account_label.label"
+description_key = "settings.account_label.description"
+default = ""
+
+[[setting]]
+key = "poll_fallback_seconds"
+type = "int"
+advanced = true
+label_key = "settings.poll_fallback_seconds.label"
+description_key = "settings.poll_fallback_seconds.description"
+default = 300
+min = 30
+max = 3600
+
+[[setting]]
+key = "max_notifications_per_sync"
+type = "int"
+advanced = true
+label_key = "settings.max_notifications_per_sync.label"
+description_key = "settings.max_notifications_per_sync.description"
+default = 25
+min = 1
+max = 100
+
+[[setting]]
+key = "open_command"
+type = "string"
+advanced = true
+label_key = "settings.open_command.label"
+description_key = "settings.open_command.description"
+default = ""
+
+[[service]]
+id = "jmap-notify"
+entry = "service.luau"
+
+[[widget]]
+id = "inbox"
+entry = "widget.luau"
+
+[[panel]]
+id = "inbox-panel"
+entry = "panel.luau"
+width = 400
+height = "content"
+max_height = 560
+placement = "attached"
+position = "auto"
+open_near_click = true
+dismiss_on_outside_click = true
