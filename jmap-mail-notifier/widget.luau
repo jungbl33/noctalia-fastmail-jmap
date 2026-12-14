@@ -2,12 +2,18 @@
 
 local protocol = require("./lib/protocol.luau")
 
-local inbox = noctalia.state.get("inbox") or {}
-local status = noctalia.state.get("status") or "starting"
-local statusDetail = noctalia.state.get("status_detail") or ""
-local account = noctalia.state.get("account") or protocol.trim(noctalia.getConfig("account_label"))
+local lastSyncRequestAt = 0
 
 local function render()
+	local rawInbox = noctalia.state.get("inbox")
+	local inbox = type(rawInbox) == "table" and rawInbox or {}
+	local rawStatus = noctalia.state.get("status")
+	local status = type(rawStatus) == "string" and rawStatus or "starting"
+	local rawDetail = noctalia.state.get("status_detail")
+	local statusDetail = type(rawDetail) == "string" and rawDetail or ""
+	local rawAccount = noctalia.state.get("account")
+	local account = type(rawAccount) == "string" and rawAccount or protocol.trim(noctalia.getConfig("account_label"))
+
 	local needsSetup = status == "unconfigured" or status == "invalid_config"
 	local count = type(inbox.count) == "number" and inbox.count or 0
 	if needsSetup then
@@ -44,37 +50,16 @@ local function render()
 			and #inbox.emails > 0
 			and type(inbox.emails[1].subject) == "string"
 		then
-			table.insert(rows, { key = "Latest", value = inbox.emails[1].subject })
+			table.insert(rows, { key = "Latest", value = protocol.truncate(inbox.emails[1].subject, 80) })
 		end
 	end
 	barWidget.setTooltip(rows)
 end
 
-noctalia.state.watch("inbox", function(value)
-	if type(value) ~= "table" then
-		return
-	end
-	inbox = value
-	render()
-end)
-
-noctalia.state.watch("status", function(value)
-	status = value or "unknown"
-	render()
-end)
-
-noctalia.state.watch("status_detail", function(value)
-	statusDetail = type(value) == "string" and value or ""
-	render()
-end)
-
-noctalia.state.watch("account", function(value)
-	if type(value) == "string" then
-		account = value
-		render()
-	end
-end)
-
+-- Noctalia does not replay writes made before a watcher was registered.
+for _, key in ipairs({ "inbox", "status", "status_detail", "account" }) do
+	noctalia.state.watch(key, render)
+end
 render()
 
 function onClick()
@@ -82,5 +67,6 @@ function onClick()
 end
 
 function onRightClick()
-	noctalia.state.set("sync_requested_at", noctalia.nowMs())
+	lastSyncRequestAt = math.max(lastSyncRequestAt + 1, noctalia.nowMs())
+	noctalia.state.set("sync_requested_at", lastSyncRequestAt)
 end

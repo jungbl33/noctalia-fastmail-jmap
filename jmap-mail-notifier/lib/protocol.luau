@@ -13,6 +13,7 @@ P.DEFAULT_POLL_FALLBACK_SECONDS = 300
 P.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC = 25
 P.MAX_INBOX_ITEMS = 25
 P.MAX_SSE_EVENT_BYTES = 65536
+local MAX_EMAIL_GET_IDS = 100
 P.EMAIL_PROPERTIES = { "id", "subject", "from", "preview", "receivedAt", "mailboxIds", "keywords" }
 
 function P.trim(s)
@@ -48,17 +49,26 @@ function P.isId(value)
 	return type(value) == "string" and #value <= 255 and string.match(value, "^[A-Za-z0-9_%-]+$") ~= nil
 end
 
+-- Extract the first non-blank line from a token file (pass(1)-style files store
+-- metadata on subsequent lines, and newlines must never enter HTTP headers).
+function P.parseSecretLine(raw)
+	if type(raw) ~= "string" then
+		return nil
+	end
+	return P.nonEmptyString(P.trim(string.match(raw, "^%s*([^\r\n]*)")))
+end
+
 -- Quote-aware argv splitting without invoking a shell. Supports single quotes,
 -- double quotes (with \" and \\ escapes), and optional {id} substitution.
 function P.parseOpenCommand(commandTemplate, emailId)
-	if type(commandTemplate) ~= "string" or string.find(commandTemplate, "[%c]") then
+	if type(commandTemplate) ~= "string" or string.find(commandTemplate, "[\0-\8\10-\31\127]") then
 		return nil
 	end
 	if emailId ~= nil and not P.isId(emailId) then
 		return nil
 	end
 
-	local rawTokens = {}
+	local argv = {}
 	local i = 1
 	local len = #commandTemplate
 	while i <= len do
@@ -123,34 +133,30 @@ function P.parseOpenCommand(commandTemplate, emailId)
 				i += 1
 			end
 		end
-		table.insert(rawTokens, table.concat(buf))
-	end
-
-	if #rawTokens == 0 then
-		return nil
-	end
-
-	local argv = {}
-	local firstTokenHasId = string.find(rawTokens[1], "{id}", 1, true) ~= nil
-	for _, token in ipairs(rawTokens) do
-		if string.find(token, "{id}", 1, true) ~= nil then
-			if emailId == nil then
-				return nil
-			end
-			local replaced = string.gsub(token, "{id}", function()
-				return emailId
-			end)
-			table.insert(argv, replaced)
-		else
-			table.insert(argv, token)
-		end
+		table.insert(argv, table.concat(buf))
 	end
 
 	if #argv == 0 or argv[1] == "" then
 		return nil
 	end
-	if #argv == 1 and P.isHttpsUrl(argv[1]) then
-		return { "xdg-open", argv[1] }
+
+	local firstTokenHasId = string.find(argv[1], "{id}", 1, true) ~= nil
+	for index, token in ipairs(argv) do
+		if string.find(token, "{id}", 1, true) ~= nil then
+			if emailId == nil then
+				return nil
+			end
+			argv[index] = string.gsub(token, "{id}", emailId)
+		end
+	end
+
+	if #argv == 1 then
+		-- Webmail SPAs may route via a URL fragment (#/...); credential-bearing
+		-- JMAP endpoints still reject fragments in P.isHttpsUrl().
+		local base = string.match(argv[1], "^([^#]+)#[^%s%c\\]*$") or argv[1]
+		if P.isHttpsUrl(base) then
+			return { "xdg-open", argv[1] }
+		end
 	end
 	if firstTokenHasId then
 		return nil
@@ -257,13 +263,32 @@ function P.parseIsoTimestamp(iso)
 		end
 		offsetSec = (hNum * 3600 + mNum * 60) * (sign == "+" and 1 or -1)
 	end
+	local year, month, day = tonumber(y), tonumber(m), tonumber(d)
+	local hour, min, sec = tonumber(hh), tonumber(mm), tonumber(ss)
+	if
+		year == nil
+		or month == nil
+		or day == nil
+		or hour == nil
+		or min == nil
+		or sec == nil
+		or month < 1
+		or month > 12
+		or day < 1
+		or day > 31
+		or hour > 23
+		or min > 59
+		or sec > 60
+	then
+		return nil
+	end
 	local base = os.time({
-		year = tonumber(y),
-		month = tonumber(m),
-		day = tonumber(d),
-		hour = tonumber(hh),
-		min = tonumber(mm),
-		sec = tonumber(ss),
+		year = year,
+		month = month,
+		day = day,
+		hour = hour,
+		min = min,
+		sec = sec,
 	})
 	if type(base) ~= "number" then
 		return nil
@@ -317,7 +342,7 @@ function P.truncate(s, maxLen)
 	return string.sub(safe, 1, endByte - 1) .. "..."
 end
 
-function P.expandEventSourceUrl(templateUrl, pingSeconds)
+function P.expandEventSourceUrl(templateUrl, pingSeconds): string?
 	if type(templateUrl) ~= "string" or templateUrl == "" then
 		return nil
 	end
@@ -398,6 +423,7 @@ local function isUnreadInInbox(email, inboxId)
 		and email.mailboxIds[inboxId] == true
 		and type(email.keywords) == "table"
 		and email.keywords["$seen"] ~= true
+		and email.keywords["$draft"] ~= true
 end
 
 function P.buildUnreadEmailList(orderedIds, emailList, inboxId)
@@ -439,7 +465,7 @@ end
 function P.filterNotifiableEmails(emails, inboxId, notifiedSet)
 	local matches = {}
 	local keys = {}
-	for _, email in ipairs(emails) do
+	for _, email in pairs(emails) do
 		if isUnreadInInbox(email, inboxId) and not notifiedSet[email.id] and not keys[email.id] then
 			keys[email.id] = receivedKey(email)
 			table.insert(matches, email)
@@ -534,22 +560,26 @@ local function findInboxId(mailboxes)
 end
 
 local function unreadQueryCall(accountId, inboxId, limit, position, callId)
-	local args = {
-		accountId = accountId,
-		filter = {
-			inMailbox = inboxId,
-			notKeyword = "$seen",
+	return {
+		"Email/query",
+		{
+			accountId = accountId,
+			filter = {
+				operator = "AND",
+				conditions = {
+					{ inMailbox = inboxId, notKeyword = "$seen" },
+					{ notKeyword = "$draft" },
+				},
+			},
+			sort = {
+				{ property = "receivedAt", isAscending = false },
+			},
+			limit = limit,
+			position = position,
+			calculateTotal = true,
 		},
-		sort = {
-			{ property = "receivedAt", isAscending = false },
-		},
-		limit = limit,
-		calculateTotal = true,
+		callId,
 	}
-	if position ~= nil then
-		args.position = position
-	end
-	return { "Email/query", args, callId }
 end
 
 function P.mailboxGetCall(accountId)
@@ -597,14 +627,17 @@ function P.emailsGetCall(accountId, ids)
 	}
 end
 
-function P.emailChangesFetchCalls(accountId, inboxId, sinceState, maxChanges)
+-- Both Email/get calls resolve ids by result reference, so maxIds (the session's
+-- emailGetLimit) caps maxChanges (RFC 8620 §5.2) and the preview query.
+function P.emailChangesFetchCalls(accountId, inboxId, sinceState, maxIds)
+	local batchLimit = maxIds or MAX_EMAIL_GET_IDS
 	return {
 		{
 			"Email/changes",
 			{
 				accountId = accountId,
 				sinceState = sinceState,
-				maxChanges = maxChanges or 100,
+				maxChanges = batchLimit,
 			},
 			"c",
 		},
@@ -621,7 +654,7 @@ function P.emailChangesFetchCalls(accountId, inboxId, sinceState, maxChanges)
 			},
 			"g",
 		},
-		unreadQueryCall(accountId, inboxId, P.MAX_INBOX_ITEMS, nil, "u"),
+		unreadQueryCall(accountId, inboxId, math.min(P.MAX_INBOX_ITEMS, batchLimit), nil, "u"),
 		{
 			"Email/get",
 			{
@@ -679,39 +712,52 @@ local function isArray(values)
 	return count == #values
 end
 
-local function isUniqueIdArray(ids)
+local function idSet(ids)
 	if not isArray(ids) then
-		return false
+		return nil
 	end
 	local seen = {}
 	for _, id in ipairs(ids) do
 		if not P.isId(id) or seen[id] then
-			return false
+			return nil
 		end
 		seen[id] = true
+	end
+	return seen
+end
+
+local function isStringSet(values)
+	if type(values) ~= "table" then
+		return false
+	end
+	for key, value in pairs(values) do
+		if not P.nonEmptyString(key) or value ~= true then
+			return false
+		end
 	end
 	return true
 end
 
--- A successful Email/get must account for each requested id exactly once.
+-- Each requested ID must be missing on the server or carry valid mailboxIds and
+-- keywords before we advance the notification cursor (RFC 8621 §§2, 4).
 local function coversIds(ids, result)
+	local missing = idSet(ids)
 	if
-		not isArray(ids)
+		not missing
 		or type(result) ~= "table"
 		or not isArray(result.list)
 		or (result.notFound ~= nil and not isArray(result.notFound))
 	then
 		return false
 	end
-	local missing = {}
-	for _, id in ipairs(ids) do
-		if not P.isId(id) or missing[id] then
-			return false
-		end
-		missing[id] = true
-	end
 	for _, email in ipairs(result.list) do
-		if type(email) ~= "table" or not missing[email.id] then
+		if
+			type(email) ~= "table"
+			or not missing[email.id]
+			or not isStringSet(email.mailboxIds)
+			or next(email.mailboxIds) == nil
+			or not isStringSet(email.keywords)
+		then
 			return false
 		end
 		missing[email.id] = nil
@@ -725,9 +771,9 @@ local function coversIds(ids, result)
 	return next(missing) == nil
 end
 
-local function parseUnreadPair(responses, queryId, getId)
-	local qName, query = findMethodResponse(responses, queryId)
-	local gName, result = findMethodResponse(responses, getId)
+local function parseUnreadPair(responses)
+	local qName, query = findMethodResponse(responses, "u")
+	local gName, result = findMethodResponse(responses, "ug")
 	if
 		qName ~= "Email/query"
 		or type(query) ~= "table"
@@ -739,16 +785,17 @@ local function parseUnreadPair(responses, queryId, getId)
 	then
 		return nil
 	end
-	return query, result
+	return { query = query, list = result.list, notFound = result.notFound }
 end
 
-function P.parseUnreadQueryResponse(methodResponses, position)
+function P.parseUnreadQueryResponse(methodResponses, position, limit)
 	local qName, query = findMethodResponse(methodResponses, "q")
 	if
 		qName ~= "Email/query"
 		or type(query) ~= "table"
 		or type(position) ~= "number"
-		or not isUniqueIdArray(query.ids)
+		or not idSet(query.ids)
+		or (limit ~= nil and #query.ids > limit)
 		or type(query.total) ~= "number"
 		or query.total % 1 ~= 0
 		or query.total < #query.ids
@@ -778,10 +825,9 @@ function P.parseEmailsGetResponse(methodResponses, expectedIds)
 	return result, nil
 end
 
-function P.parseEmailChangesResponse(methodResponses)
+function P.parseEmailChangesResponse(methodResponses, sinceState)
 	local cName, cData = findMethodResponse(methodResponses, "c")
-	local query, result = parseUnreadPair(methodResponses, "u", "ug")
-	local unreadSnapshot = query and { query = query, list = result.list }
+	local unreadSnapshot = parseUnreadPair(methodResponses)
 
 	if cName == "error" and type(cData) == "table" and cData.type == "cannotCalculateChanges" then
 		return {
@@ -792,55 +838,76 @@ function P.parseEmailChangesResponse(methodResponses)
 
 	local newState = type(cData) == "table" and P.nonEmptyString(cData.newState) or nil
 	if cName ~= "Email/changes" or newState == nil or type(cData.hasMoreChanges) ~= "boolean" then
-		return nil, "unexpected Email/changes response: " .. tostring(cName), unreadSnapshot
+		return nil, "unexpected Email/changes response", unreadSnapshot
+	end
+	if sinceState ~= nil and cData.oldState ~= nil and cData.oldState ~= sinceState then
+		return nil, "Email/changes returned a different starting state", unreadSnapshot
+	end
+	if (cData.updated ~= nil and not idSet(cData.updated)) or (cData.destroyed ~= nil and not idSet(cData.destroyed)) then
+		return nil, "invalid Email/changes IDs", unreadSnapshot
 	end
 
 	local gName, gData = findMethodResponse(methodResponses, "g")
 	if gName ~= "Email/get" or not coversIds(cData.created, gData) then
-		return nil, "incomplete Email/get response: " .. tostring(gName), unreadSnapshot
+		return nil, "incomplete Email/get response", unreadSnapshot
 	end
 
 	return {
 		kind = "changes",
 		newState = newState,
 		hasMoreChanges = cData.hasMoreChanges == true,
-		createdEmails = gData.list,
+		created = gData,
+		updated = cData.updated or {},
+		destroyed = cData.destroyed or {},
 		unread = unreadSnapshot,
 	}, nil
 end
 
+local function sanitizeServerReason(raw, fallback)
+	local cleaned = P.nonEmptyString(P.truncate(P.collapseWhitespace(raw), 160))
+	return cleaned or fallback
+end
+
+local function markReadFailure(errType, description)
+	local safeType = sanitizeServerReason(errType, "error")
+	return {
+		ok = false,
+		readOnly = safeType == "accountReadOnly" or safeType == "forbidden",
+		uncertain = safeType == "serverPartialFail",
+		reason = sanitizeServerReason(description, safeType),
+	}
+end
+
 function P.parseEmailMarkReadResponse(methodResponses, emailId)
 	if not P.isId(emailId) then
-		return { ok = false, readOnly = false, reason = "invalid email id" }
+		return markReadFailure("invalid email id")
 	end
 	local name, data = findMethodResponse(methodResponses, "mr")
 	if name == "error" then
-		local errType = type(data) == "table" and P.nonEmptyString(data.type) or "error"
-		local desc = type(data) == "table" and P.nonEmptyString(data.description) or nil
-		local readOnly = errType == "accountReadOnly" or errType == "forbidden"
-		return {
-			ok = false,
-			readOnly = readOnly,
-			reason = desc or errType,
-		}
+		local errType = type(data) == "table" and data.type or "error"
+		local desc = type(data) == "table" and data.description or nil
+		return markReadFailure(errType, desc)
 	end
 	if name ~= "Email/set" or type(data) ~= "table" then
-		return { ok = false, readOnly = false, reason = "unexpected Email/set response" }
+		return markReadFailure("unexpected Email/set response")
 	end
-	if type(data.notUpdated) == "table" and data.notUpdated[emailId] ~= nil then
-		local setErr = data.notUpdated[emailId]
-		local errType = type(setErr) == "table" and P.nonEmptyString(setErr.type) or "notUpdated"
-		local desc = type(setErr) == "table" and P.nonEmptyString(setErr.description) or nil
-		local readOnly = errType == "forbidden" or errType == "accountReadOnly"
-		return {
-			ok = false,
-			readOnly = readOnly,
-			reason = desc or errType,
-		}
+	if data.notUpdated ~= nil and (type(data.notUpdated) ~= "table" or next(data.notUpdated) ~= nil) then
+		local setErr = type(data.notUpdated) == "table" and data.notUpdated[emailId] or nil
+		local errType = type(setErr) == "table" and setErr.type or "notUpdated"
+		local desc = type(setErr) == "table" and setErr.description or nil
+		return markReadFailure(errType, desc)
 	end
-	-- Noctalia decodes JMAP JSON `updated: {"M1": null}` as Lua `{}`, dropping the key.
-	-- Absence of a method error and notUpdated[emailId] confirms the update succeeded.
-	return { ok = true, readOnly = false, reason = nil }
+	-- Noctalia drops the inner key in `{"updated":{"M1":null}}`, decoding it as `{}`
+	-- (still a table), whereas RFC 8620 §5.3 `"updated": null` decodes as Lua `nil`.
+	if type(data.updated) ~= "table" then
+		return markReadFailure("missing Email/set update")
+	end
+	for id, patch in pairs(data.updated) do
+		if id ~= emailId or type(patch) ~= "table" then
+			return markReadFailure("unexpected Email/set update")
+		end
+	end
+	return { ok = true, readOnly = false, uncertain = false, reason = nil }
 end
 
 function P.parseSession(decoded, pingSeconds)
@@ -876,11 +943,12 @@ function P.parseSession(decoded, pingSeconds)
 	if accountName == nil then
 		accountName = P.nonEmptyString(P.trim(decoded.username))
 	end
-	local maxObjectsInGet = nil
+	-- RFC 8620 §§2, 5.1: an Email/get naming more ids than maxObjectsInGet fails with requestTooLarge.
+	local emailGetLimit = MAX_EMAIL_GET_IDS
 	local caps = type(decoded.capabilities) == "table" and decoded.capabilities
 	local core = type(caps) == "table" and caps[P.JMAP_CORE]
 	if type(core) == "table" and type(core.maxObjectsInGet) == "number" and core.maxObjectsInGet >= 1 then
-		maxObjectsInGet = math.floor(core.maxObjectsInGet)
+		emailGetLimit = math.min(emailGetLimit, math.floor(core.maxObjectsInGet))
 	end
 	return {
 		apiUrl = apiUrl,
@@ -888,7 +956,7 @@ function P.parseSession(decoded, pingSeconds)
 		accountId = accountId,
 		accountName = accountName,
 		isReadOnly = isReadOnly,
-		maxObjectsInGet = maxObjectsInGet,
+		emailGetLimit = emailGetLimit,
 	}
 end
 
@@ -912,12 +980,13 @@ end
 
 -- Returns (frame, sawActivity):
 --   frame: { eventType, rawData } when a blank line completes an event within the byte limit, else nil.
---   sawActivity: true when the line confirms a live stream (comment, event, or completed/dropped frame).
+--   sawActivity: true when the line confirms a live stream (comment or completed/dropped frame).
 function P.createSseFrameParser()
 	local sseEvent = ""
 	local sseData = {}
 	local sseBytes = 0
 	local oversized = false
+	local firstLine = true
 
 	local function reset()
 		sseEvent = ""
@@ -931,14 +1000,21 @@ function P.createSseFrameParser()
 			return nil, false
 		end
 		local line = string.gsub(rawLine, "\r$", "")
+		if firstLine then
+			firstLine = false
+			if string.sub(line, 1, 3) == "\239\187\191" then
+				line = string.sub(line, 4)
+			end
+		end
 		if line == "" then
 			if oversized then
 				reset()
 				return nil, true
 			end
 			if #sseData == 0 then
+				local hadEvent = sseEvent ~= ""
 				sseEvent = ""
-				return nil, false
+				return nil, hadEvent
 			end
 			local frame = {
 				eventType = sseEvent,
@@ -950,7 +1026,7 @@ function P.createSseFrameParser()
 			return nil, true
 		elseif string.sub(line, 1, 6) == "event:" then
 			sseEvent = P.trim(string.sub(line, 7))
-			return nil, true
+			return nil, false
 		elseif string.sub(line, 1, 5) == "data:" then
 			if oversized then
 				return nil, false

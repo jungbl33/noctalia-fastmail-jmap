@@ -80,7 +80,7 @@ shell pipes, redirects, and variable expansion are not supported.
 | `auth_mode` | `select` | `"bearer"` | `bearer` (`Authorization: Bearer`) or `basic` (HTTP Basic with `username` + password). |
 | `username` | `string` | `""` | Account username or email address (shown only when `auth_mode` is `basic`). |
 | `api_token` | `string` (`secret`) | `""` | API token or app password. Read-only `Mail` scope covers notifications/badge/previews; read/write `Mail` scope enables `Mark as read`. Ignored when `token_file` is set. |
-| `token_file` | `file` (advanced) | `""` | Optional path to a file containing the token or password. Takes precedence over `api_token` and reloads automatically after HTTP 401/403 rotation. |
+| `token_file` | `file` (advanced) | `""` | Optional path to a file whose first non-blank line is the token or password (later lines, such as `pass` metadata, are ignored). Takes precedence over `api_token` and reloads after HTTP 401 or a sync/SSE 403; a 403 on `Mark as read` disables writes for the session. |
 | `account_label` | `string` | `""` | Optional display name for tooltips, panel header, and summary notifications. Defaults to the JMAP session account name. |
 | `poll_fallback_seconds` | `int` (advanced) | `300` | Sync interval in seconds (`30`–`3600`). Used both as a safety poll with SSE and as the main sync interval if the server does not support SSE push. |
 | `max_notifications_per_sync` | `int` (advanced) | `25` | Maximum desktop notifications per sync (`1`–`100`), including any overflow summary toast. |
@@ -97,5 +97,5 @@ noctalia msg plugin jungbl33/jmap-mail-notifier:jmap-notify all sync
 ## Notes
 
 - **Network access**: Connects only to the configured HTTPS `session_url` and the HTTPS `apiUrl` (and optional `eventSourceUrl`) returned in the JMAP session object. If `eventSourceUrl` is omitted or returns HTTP `404`/`405`/`501`, the plugin automatically switches to polling mode.
-- **Persistent state**: Stores the last synced JMAP `Email` state cursor, Inbox mailbox ID, and up to 500 notified email IDs in `state.json` under the plugin data directory (`noctalia.pluginDataDir()`). No email bodies are fetched or written to disk.
+- **Persistent state**: Stores the session host/port, account ID, last synced JMAP `Email` state cursor, Inbox mailbox ID, and up to 500 notified email IDs in `state.json` under the plugin data directory (`noctalia.pluginDataDir()`). URL paths/queries and email bodies are never written to disk.
 - **Spawned processes**: None by default. External processes run only when `open_command` is explicitly configured.

@@ -8,17 +8,36 @@ function M.createPanel(host, ui, panel, protocol)
 	assert(type(panel) == "table", "panel adapter is required")
 	assert(type(protocol) == "table", "protocol module is required")
 
-	local inbox = host.state.get("inbox") or {}
-	local status = host.state.get("status") or "starting"
-	local statusDetail = host.state.get("status_detail") or ""
-	local account = host.state.get("account") or protocol.trim(host.getConfig("account_label"))
-	local canWrite = host.state.get("can_write") == true
-	local markingIds = type(host.state.get("marking_ids")) == "table" and host.state.get("marking_ids") or {}
-	local writeNotice = type(host.state.get("write_notice")) == "string" and host.state.get("write_notice") or ""
+	local inbox = {}
+	local status = "starting"
+	local statusDetail = ""
+	local account = ""
+	local canWrite = false
+	local markingIds = {}
+	local writeNotice = ""
+
+	local function syncFromHostState()
+		local rawInbox = host.state.get("inbox")
+		inbox = type(rawInbox) == "table" and rawInbox or {}
+		local rawStatus = host.state.get("status")
+		status = type(rawStatus) == "string" and rawStatus or "starting"
+		local rawDetail = host.state.get("status_detail")
+		statusDetail = type(rawDetail) == "string" and rawDetail or ""
+		local rawAccount = host.state.get("account")
+		account = type(rawAccount) == "string" and rawAccount or protocol.trim(host.getConfig("account_label"))
+		canWrite = host.state.get("can_write") == true
+		local rawMarking = host.state.get("marking_ids")
+		markingIds = type(rawMarking) == "table" and rawMarking or {}
+		local rawNotice = host.state.get("write_notice")
+		writeNotice = type(rawNotice) == "string" and rawNotice or ""
+	end
+
+	syncFromHostState()
 
 	local isOpen = false
 	local hoveredId = nil
 	local expandedId = nil
+	local lastSyncRequestAt = 0
 	local lastMarkReadRequestAt = 0
 
 	local function formatShortTimestamp(iso)
@@ -92,6 +111,49 @@ function M.createPanel(host, ui, panel, protocol)
 		return base .. " · " .. tostring(status)
 	end
 
+	local function renderNoticeView(header, glyph, glyphColor, title, subtitle, showSettingsAction)
+		local bodyChildren = {
+			ui.glyph({ name = glyph, size = 28, color = glyphColor }),
+			ui.label({
+				key = "notice-title",
+				text = title,
+				fontSize = 14,
+				fontWeight = "semibold",
+				color = "on_surface",
+				textAlign = "center",
+				maxLines = 2,
+			}),
+			ui.label({
+				key = "notice-subtitle",
+				text = subtitle,
+				fontSize = 12,
+				color = "on_surface_variant",
+				textAlign = "center",
+				maxLines = 0,
+			}),
+		}
+		if showSettingsAction and type(host.openSettings) == "function" then
+			table.insert(
+				bodyChildren,
+				ui.button({
+					key = "notice-open-settings",
+					text = "Open settings",
+					glyph = "settings",
+					glyphSize = 13,
+					fontSize = 12,
+					variant = "primary",
+					controlSize = "sm",
+					onClick = "onOpenSettingsClicked",
+				})
+			)
+		end
+		return ui.column({ gap = 10, padding = 4, flexGrow = 0 }, {
+			header,
+			ui.separator({}),
+			ui.column({ gap = 8, padding = 20, align = "center" }, bodyChildren),
+		})
+	end
+
 	local function renderListView()
 		local generation = inbox.generation
 		local list = type(inbox.emails) == "table" and inbox.emails or {}
@@ -118,6 +180,7 @@ function M.createPanel(host, ui, panel, protocol)
 			table.insert(
 				headerChildren,
 				ui.button({
+					key = "header-sync",
 					glyph = "refresh",
 					glyphSize = 14,
 					variant = "ghost",
@@ -132,6 +195,7 @@ function M.createPanel(host, ui, panel, protocol)
 			table.insert(
 				headerChildren,
 				ui.button({
+					key = "header-open-external",
 					glyph = "external-link",
 					glyphSize = 14,
 					variant = "ghost",
@@ -145,44 +209,14 @@ function M.createPanel(host, ui, panel, protocol)
 		local header = ui.row({ gap = 8, align = "center" }, headerChildren)
 
 		if needsSetup then
-			local setupChildren = {
-				ui.glyph({
-					name = "settings",
-					size = 28,
-					color = status == "invalid_config" and "error" or "on_surface_variant",
-				}),
-				ui.label({
-					text = status == "invalid_config" and "Invalid JMAP settings" or ("Configure " .. protocol.DEFAULT_TITLE),
-					fontSize = 14,
-					fontWeight = "semibold",
-					color = "on_surface",
-				}),
-				ui.label({
-					text = statusDetail ~= "" and statusDetail or "Set JMAP session URL and credentials in settings",
-					fontSize = 12,
-					color = "on_surface_variant",
-					textAlign = "center",
-				}),
-			}
-			if type(host.openSettings) == "function" then
-				table.insert(
-					setupChildren,
-					ui.button({
-						text = "Open settings",
-						glyph = "settings",
-						glyphSize = 13,
-						fontSize = 12,
-						variant = "primary",
-						controlSize = "sm",
-						onClick = "onOpenSettingsClicked",
-					})
-				)
-			end
-			return ui.column({ gap = 10, padding = 4, flexGrow = 0 }, {
+			return renderNoticeView(
 				header,
-				ui.separator({}),
-				ui.column({ gap = 8, padding = 20, align = "center" }, setupChildren),
-			})
+				"settings",
+				status == "invalid_config" and "error" or "on_surface_variant",
+				status == "invalid_config" and "Invalid JMAP settings" or ("Configure " .. protocol.DEFAULT_TITLE),
+				statusDetail ~= "" and statusDetail or "Set JMAP session URL and credentials in settings",
+				true
+			)
 		end
 
 		if #list == 0 then
@@ -206,35 +240,7 @@ function M.createPanel(host, ui, panel, protocol)
 				emptyTitle = tostring(inbox.count) .. " unread in Inbox"
 				emptySubtitle = "Sync to load unread messages"
 			end
-			local emptyChildren = {
-				ui.glyph({ name = emptyGlyph, size = 28, color = emptyGlyphColor }),
-				ui.label({ text = emptyTitle, fontSize = 14, fontWeight = "semibold", color = "on_surface" }),
-				ui.label({
-					text = emptySubtitle,
-					fontSize = 12,
-					color = "on_surface_variant",
-					textAlign = "center",
-				}),
-			}
-			if showSettingsAction and type(host.openSettings) == "function" then
-				table.insert(
-					emptyChildren,
-					ui.button({
-						text = "Open settings",
-						glyph = "settings",
-						glyphSize = 13,
-						fontSize = 12,
-						variant = "primary",
-						controlSize = "sm",
-						onClick = "onOpenSettingsClicked",
-					})
-				)
-			end
-			return ui.column({ gap = 10, padding = 4, flexGrow = 0 }, {
-				header,
-				ui.separator({}),
-				ui.column({ gap = 8, padding = 20, align = "center" }, emptyChildren),
-			})
+			return renderNoticeView(header, emptyGlyph, emptyGlyphColor, emptyTitle, emptySubtitle, showSettingsAction)
 		end
 
 		local rows = {}
@@ -313,7 +319,7 @@ function M.createPanel(host, ui, panel, protocol)
 					opacity = isMarking and 0.6 or 1,
 					onHover = "onRowHover",
 					onClick = function()
-						if isMarking then
+						if isMarking or markingIds[email.id] == true then
 							return
 						end
 						if hasExternalOpener then
@@ -331,13 +337,17 @@ function M.createPanel(host, ui, panel, protocol)
 			ui.separator({}),
 		}
 
+		-- Key conditional sibling labels so Noctalia's retained-node reconciler
+		-- never reuses the centered footer node for a left-aligned banner.
 		if status == "retrying" and statusDetail ~= "" then
 			table.insert(
 				sections,
 				ui.label({
+					key = "status-banner",
 					text = statusDetail,
 					fontSize = 11,
 					color = "error",
+					textAlign = "start",
 					maxLines = 2,
 				})
 			)
@@ -345,24 +355,30 @@ function M.createPanel(host, ui, panel, protocol)
 			table.insert(
 				sections,
 				ui.label({
+					key = "status-banner",
 					text = writeNotice,
 					fontSize = 11,
 					color = "on_surface_variant",
+					textAlign = "start",
 					maxLines = 2,
 				})
 			)
 		end
 
-		table.insert(sections, ui.scroll({ key = "inbox-list-scroll", flexGrow = 1, gap = 6 }, rows))
+		-- Scope the scroll container key by generation because Noctalia resolves
+		-- queued clicks by key path and email IDs can collide across accounts.
+		table.insert(sections, ui.scroll({ key = "inbox-list-" .. tostring(generation), flexGrow = 1, gap = 6 }, rows))
 
 		if count > #list then
 			table.insert(
 				sections,
 				ui.label({
+					key = "more-unread-footer",
 					text = "+" .. tostring(count - #list) .. " more unread in Inbox",
 					fontSize = 11,
 					color = "on_surface_variant",
 					textAlign = "center",
+					maxLines = 1,
 				})
 			)
 		end
@@ -386,15 +402,20 @@ function M.createPanel(host, ui, panel, protocol)
 		if inbox.generation ~= value.generation then
 			hoveredId = nil
 			expandedId = nil
-		elseif expandedId ~= nil then
-			local stillPresent = false
+		elseif hoveredId ~= nil or expandedId ~= nil then
+			local hasHovered, hasExpanded = false, false
 			for _, item in ipairs(type(value.emails) == "table" and value.emails or {}) do
+				if item.id == hoveredId then
+					hasHovered = true
+				end
 				if item.id == expandedId then
-					stillPresent = true
-					break
+					hasExpanded = true
 				end
 			end
-			if not stillPresent then
+			if not hasHovered then
+				hoveredId = nil
+			end
+			if not hasExpanded then
 				expandedId = nil
 			end
 		end
@@ -403,7 +424,7 @@ function M.createPanel(host, ui, panel, protocol)
 	end)
 
 	host.state.watch("status", function(value)
-		status = value or "unknown"
+		status = type(value) == "string" and value or "unknown"
 		render()
 	end)
 
@@ -448,7 +469,8 @@ function M.createPanel(host, ui, panel, protocol)
 	end
 
 	function view.onSyncClicked()
-		host.state.set("sync_requested_at", host.nowMs())
+		lastSyncRequestAt = math.max(lastSyncRequestAt + 1, host.nowMs())
+		host.state.set("sync_requested_at", lastSyncRequestAt)
 	end
 
 	function view.onOpenExternalClicked()
@@ -464,13 +486,7 @@ function M.createPanel(host, ui, panel, protocol)
 
 	function view.onOpen(_context)
 		isOpen = true
-		inbox = host.state.get("inbox") or {}
-		status = host.state.get("status") or status
-		statusDetail = host.state.get("status_detail") or ""
-		account = host.state.get("account") or protocol.trim(host.getConfig("account_label"))
-		canWrite = host.state.get("can_write") == true
-		markingIds = type(host.state.get("marking_ids")) == "table" and host.state.get("marking_ids") or {}
-		writeNotice = type(host.state.get("write_notice")) == "string" and host.state.get("write_notice") or ""
+		syncFromHostState()
 		hoveredId = nil
 		expandedId = nil
 		render()

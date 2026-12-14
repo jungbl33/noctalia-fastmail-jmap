@@ -22,7 +22,7 @@
     },
     "token_file": {
       "label": "Token file",
-      "description": "Optional path to a file containing the API token or password (takes precedence over API token and reloads after auth rotation)."
+      "description": "Optional path to a file whose first non-blank line is the API token or password (takes precedence over API token and reloads after auth rotation)."
     },
     "account_label": {
       "label": "Account label",
