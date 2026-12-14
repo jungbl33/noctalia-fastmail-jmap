@@ -1,5 +1,5 @@
 {
-  description = "Noctalia JMAP email notification and inbox panel plugin";
+  description = "Noctalia JMAP new-mail notification, unread badge, and quick triage plugin";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -21,16 +21,16 @@
           pkgs = nixpkgs.legacyPackages.${system};
           inherit (pkgs) lib;
           plugin = pkgs.stdenvNoCC.mkDerivation {
-            pname = "noctalia-jmap-mail";
+            pname = "noctalia-jmap-mail-notifier";
             version = "1.0.0";
-            src = ./jmap-mail;
+            src = ./jmap-mail-notifier;
             dontBuild = true;
             installPhase = ''
               mkdir -p "$out"
               cp -r . "$out/"
             '';
             meta = {
-              description = "Noctalia JMAP email notification and inbox panel plugin";
+              description = "Noctalia JMAP new-mail notification, unread badge, and quick triage plugin";
               license = lib.licenses.blueOak100;
               platforms = lib.platforms.linux;
             };
@@ -50,7 +50,7 @@
         in
         {
           default =
-            pkgs.runCommand "noctalia-jmap-mail-tests"
+            pkgs.runCommand "noctalia-jmap-mail-notifier-tests"
               {
                 nativeBuildInputs = [
                   pkgs.gnugrep
@@ -146,7 +146,7 @@
                 touch "$out"
               '';
 
-          formatting = pkgs.runCommand "noctalia-jmap-mail-formatting" { } ''
+          formatting = pkgs.runCommand "noctalia-jmap-mail-notifier-formatting" { } ''
             ${pkgs.nixfmt}/bin/nixfmt --check ${./flake.nix}
             touch "$out"
           '';

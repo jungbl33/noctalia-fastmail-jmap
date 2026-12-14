@@ -4,38 +4,16 @@ local P = {}
 
 P.JMAP_CORE = "urn:ietf:params:jmap:core"
 P.JMAP_MAIL = "urn:ietf:params:jmap:mail"
-P.PLUGIN_ID = "jungbl33/jmap-mail"
+P.PLUGIN_ID = "jungbl33/jmap-mail-notifier"
 P.PANEL_ID = P.PLUGIN_ID .. ":inbox-panel"
-P.LOG_PREFIX = "[jmap-mail] "
-P.DEFAULT_TITLE = "JMAP Mail"
+P.LOG_PREFIX = "[jmap-mail-notifier] "
+P.DEFAULT_TITLE = "JMAP Mail Notifier"
 P.DEFAULT_SENDER = "Unknown sender"
 P.DEFAULT_POLL_FALLBACK_SECONDS = 300
 P.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC = 25
 P.MAX_INBOX_ITEMS = 25
-P.MAX_BODY_CHARS = 8000
-P.MAX_BODY_VALUE_BYTES = 65536
 P.MAX_SSE_EVENT_BYTES = 65536
 P.EMAIL_PROPERTIES = { "id", "subject", "from", "preview", "receivedAt", "mailboxIds", "keywords" }
-P.EMAIL_BODY_PROPERTIES = {
-	"id",
-	"subject",
-	"from",
-	"to",
-	"receivedAt",
-	"preview",
-	"textBody",
-	"htmlBody",
-	"bodyValues",
-}
-
-local HTML_ENTITIES = {
-	nbsp = " ",
-	lt = "<",
-	gt = ">",
-	quot = '"',
-	apos = "'",
-	amp = "&",
-}
 
 function P.trim(s)
 	if type(s) ~= "string" then
@@ -153,23 +131,16 @@ function P.parseOpenCommand(commandTemplate, emailId)
 	end
 
 	local argv = {}
+	local firstTokenHasId = string.find(rawTokens[1], "{id}", 1, true) ~= nil
 	for _, token in ipairs(rawTokens) do
 		if string.find(token, "{id}", 1, true) ~= nil then
-			if emailId ~= nil then
-				local replaced = string.gsub(token, "{id}", function()
-					return emailId
-				end)
-				table.insert(argv, replaced)
-			elseif token == "{id}" then
-				if #argv > 1 and argv[#argv] == "--" then
-					table.remove(argv)
-				end
-			else
-				local replaced = string.gsub(token, "{id}", "")
-				if replaced ~= "" then
-					table.insert(argv, replaced)
-				end
+			if emailId == nil then
+				return nil
 			end
+			local replaced = string.gsub(token, "{id}", function()
+				return emailId
+			end)
+			table.insert(argv, replaced)
 		else
 			table.insert(argv, token)
 		end
@@ -178,10 +149,20 @@ function P.parseOpenCommand(commandTemplate, emailId)
 	if #argv == 0 or argv[1] == "" then
 		return nil
 	end
+	if #argv == 1 and P.isHttpsUrl(argv[1]) then
+		return { "xdg-open", argv[1] }
+	end
+	if firstTokenHasId then
+		return nil
+	end
 	return argv
 end
 
 function P.hasOpenCommand(host)
+	return P.parseOpenCommand(host.getConfig("open_command"), "0") ~= nil
+end
+
+function P.canOpenInbox(host)
 	return P.parseOpenCommand(host.getConfig("open_command"), nil) ~= nil
 end
 
@@ -404,8 +385,8 @@ function P.formatEmailListItem(email)
 	return {
 		id = email.id,
 		sender = P.formatSender(email),
-		subject = P.truncate(subject, 120),
-		preview = P.truncate(preview, 200),
+		subject = P.truncate(subject, 200),
+		preview = P.truncate(preview, 256),
 		receivedAt = P.nonEmptyString(email and email.receivedAt) or "",
 	}
 end
@@ -438,114 +419,6 @@ function P.buildUnreadEmailList(orderedIds, emailList, inboxId)
 		end
 	end
 	return items
-end
-
-function P.formatRecipients(addrList)
-	if type(addrList) ~= "table" or #addrList == 0 then
-		return ""
-	end
-	local parts = {}
-	for _, entry in ipairs(addrList) do
-		if type(entry) == "table" then
-			local name = P.collapseWhitespace(entry.name or "")
-			local addr = P.collapseWhitespace(entry.email or "")
-			if name ~= "" and addr ~= "" and name ~= addr then
-				table.insert(parts, name .. " <" .. addr .. ">")
-			elseif addr ~= "" then
-				table.insert(parts, addr)
-			elseif name ~= "" then
-				table.insert(parts, name)
-			end
-		end
-	end
-	return P.truncate(table.concat(parts, ", "), 200)
-end
-
-local function validHtmlCodePoint(code)
-	return code ~= nil and code >= 32 and code <= 0x10FFFF and (code < 0xD800 or code > 0xDFFF)
-end
-
-local function decodeHtmlEntity(ent)
-	local lower = string.lower(ent)
-	local named = HTML_ENTITIES[lower]
-	if named ~= nil then
-		return named
-	end
-	local dec = string.match(lower, "^#(%d+)$")
-	if dec ~= nil then
-		local code = tonumber(dec)
-		if validHtmlCodePoint(code) then
-			return utf8.char(code)
-		end
-	end
-	local hex = string.match(lower, "^#x(%x+)$")
-	if hex ~= nil then
-		local code = tonumber(hex, 16)
-		if validHtmlCodePoint(code) then
-			return utf8.char(code)
-		end
-	end
-	return "&" .. ent .. ";"
-end
-
-function P.stripHtmlToText(html)
-	if type(html) ~= "string" or html == "" then
-		return ""
-	end
-	local text = string.gsub(html, "<!%-%-.-%-%->", "")
-	text = string.gsub(text, "<[sS][cC][rR][iI][pP][tT].-</[sS][cC][rR][iI][pP][tT]>", "")
-	text = string.gsub(text, "<[sS][tT][yY][lL][eE].-</[sS][tT][yY][lL][eE]>", "")
-	text = string.gsub(text, "<[hH][eE][aA][dD].-</[hH][eE][aA][dD]>", "")
-	text = string.gsub(text, "<[bB][rR][^>]*>", "\n")
-	text = string.gsub(text, "</[pP][^>]*>", "\n\n")
-	text = string.gsub(text, "</[dD][iI][vV][^>]*>", "\n")
-	text = string.gsub(text, "</[lL][iI][^>]*>", "\n")
-	text = string.gsub(text, "</[tT][rR][^>]*>", "\n")
-	text = string.gsub(text, "</[hH][1-6][^>]*>", "\n\n")
-	text = string.gsub(text, "<[^>]+>", "")
-	text = string.gsub(text, "&([#%w]+);", decodeHtmlEntity)
-	text = string.gsub(text, "\r\n", "\n")
-	text = string.gsub(text, "[ \t]+\n", "\n")
-	text = string.gsub(text, "\n[ \t]+", "\n")
-	text = string.gsub(text, "\n\n\n+", "\n\n")
-	return P.trim(text)
-end
-
-local function extractPartTexts(parts, bodyValues, stripHtml)
-	if type(parts) ~= "table" or type(bodyValues) ~= "table" then
-		return ""
-	end
-	local chunks = {}
-	for _, part in ipairs(parts) do
-		local partId = type(part) == "table" and part.partId or nil
-		local val = (type(partId) == "string") and bodyValues[partId] or nil
-		if type(val) == "table" and type(val.value) == "string" and val.value ~= "" then
-			local chunk = if stripHtml or part.type == "text/html"
-				then P.stripHtmlToText(val.value)
-				else P.trim(string.gsub(val.value, "\r\n", "\n"))
-			if chunk ~= "" then
-				table.insert(chunks, chunk)
-			end
-		end
-	end
-	return table.concat(chunks, "\n\n")
-end
-
-function P.extractEmailBodyText(email)
-	if type(email) ~= "table" then
-		return "(No text content)"
-	end
-	local bodyText = extractPartTexts(email.textBody, email.bodyValues, false)
-	if bodyText == "" then
-		bodyText = extractPartTexts(email.htmlBody, email.bodyValues, true)
-	end
-	if bodyText == "" then
-		bodyText = P.collapseWhitespace(email.preview or "")
-	end
-	if bodyText == "" then
-		return "(No text content)"
-	end
-	return P.truncate(bodyText, P.MAX_BODY_CHARS)
 end
 
 -- JMAP UTCDate uses a trailing Z with optional fractional seconds. Drop
@@ -765,18 +638,18 @@ function P.emailChangesFetchCalls(accountId, inboxId, sinceState, maxChanges)
 	}
 end
 
-function P.emailBodyGetCall(accountId, emailId)
+function P.emailMarkReadCall(accountId, emailId)
 	return {
-		"Email/get",
+		"Email/set",
 		{
 			accountId = accountId,
-			ids = { emailId },
-			properties = P.EMAIL_BODY_PROPERTIES,
-			fetchTextBodyValues = true,
-			fetchHTMLBodyValues = true,
-			maxBodyValueBytes = P.MAX_BODY_VALUE_BYTES,
+			update = {
+				[emailId] = {
+					["keywords/$seen"] = true,
+				},
+			},
 		},
-		"body",
+		"mr",
 	}
 end
 
@@ -936,28 +809,38 @@ function P.parseEmailChangesResponse(methodResponses)
 	}, nil
 end
 
-function P.parseEmailBodyResponse(methodResponses, emailId)
-	local gName, gData = findMethodResponse(methodResponses, "body")
-	if gName ~= "Email/get" or type(gData) ~= "table" or type(gData.list) ~= "table" then
-		return nil, "unexpected Email/get body response"
+function P.parseEmailMarkReadResponse(methodResponses, emailId)
+	if not P.isId(emailId) then
+		return { ok = false, readOnly = false, reason = "invalid email id" }
 	end
-	local emailObj = gData.list[1]
-	if not P.isId(emailId) or type(emailObj) ~= "table" or emailObj.id ~= emailId or #gData.list ~= 1 then
-		return nil, "message not found"
+	local name, data = findMethodResponse(methodResponses, "mr")
+	if name == "error" then
+		local errType = type(data) == "table" and P.nonEmptyString(data.type) or "error"
+		local desc = type(data) == "table" and P.nonEmptyString(data.description) or nil
+		local readOnly = errType == "accountReadOnly" or errType == "forbidden"
+		return {
+			ok = false,
+			readOnly = readOnly,
+			reason = desc or errType,
+		}
 	end
-	local subject = P.collapseWhitespace(emailObj.subject or "")
-	if subject == "" then
-		subject = "(No subject)"
+	if name ~= "Email/set" or type(data) ~= "table" then
+		return { ok = false, readOnly = false, reason = "unexpected Email/set response" }
 	end
-	return {
-		id = emailId,
-		status = "ready",
-		sender = P.formatSender(emailObj),
-		to = P.formatRecipients(emailObj.to),
-		subject = P.truncate(subject, 200),
-		receivedAt = P.nonEmptyString(emailObj.receivedAt) or "",
-		text = P.extractEmailBodyText(emailObj),
-	}, nil
+	if type(data.notUpdated) == "table" and data.notUpdated[emailId] ~= nil then
+		local setErr = data.notUpdated[emailId]
+		local errType = type(setErr) == "table" and P.nonEmptyString(setErr.type) or "notUpdated"
+		local desc = type(setErr) == "table" and P.nonEmptyString(setErr.description) or nil
+		local readOnly = errType == "forbidden" or errType == "accountReadOnly"
+		return {
+			ok = false,
+			readOnly = readOnly,
+			reason = desc or errType,
+		}
+	end
+	-- Noctalia decodes JMAP JSON `updated: {"M1": null}` as Lua `{}`, dropping the key.
+	-- Absence of a method error and notUpdated[emailId] confirms the update succeeded.
+	return { ok = true, readOnly = false, reason = nil }
 end
 
 function P.parseSession(decoded, pingSeconds)
@@ -982,10 +865,12 @@ function P.parseSession(decoded, pingSeconds)
 		end
 	end
 	local accountName = nil
+	local isReadOnly = false
 	if type(decoded.accounts) == "table" then
 		local acct = decoded.accounts[accountId]
 		if type(acct) == "table" then
 			accountName = P.nonEmptyString(P.trim(acct.name))
+			isReadOnly = acct.isReadOnly == true
 		end
 	end
 	if accountName == nil then
@@ -1002,6 +887,7 @@ function P.parseSession(decoded, pingSeconds)
 		eventSourceUrl = eventSourceUrl,
 		accountId = accountId,
 		accountName = accountName,
+		isReadOnly = isReadOnly,
 		maxObjectsInGet = maxObjectsInGet,
 	}
 end

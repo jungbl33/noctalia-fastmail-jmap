@@ -27,7 +27,3 @@ end
 function onOpenSettingsClicked()
 	view.onOpenSettingsClicked()
 end
-
-function onBackClicked()
-	view.onBackClicked()
-end

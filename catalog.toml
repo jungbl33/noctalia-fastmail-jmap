@@ -2,13 +2,13 @@
 # Keeps this repository directly usable with `noctalia msg plugins source add <name> git <repo-url>`.
 
 [[plugin]]
-id = "jungbl33/jmap-mail"
-name = "JMAP Mail"
+id = "jungbl33/jmap-mail-notifier"
+name = "JMAP Mail Notifier"
 version = "1.0.0"
 plugin_api = 56
 author = "jungbl33"
 license = "BlueOak-1.0.0"
 icon = "mail"
-description = "JMAP email notifications and unread inbox panel with live SSE push and persistent catch-up."
+description = "New-mail notifications, unread badge, and quick triage for JMAP servers. Opens your mail app or webmail to read."
 tags = ["bar", "panel", "service", "network", "productivity"]
 dependencies = []

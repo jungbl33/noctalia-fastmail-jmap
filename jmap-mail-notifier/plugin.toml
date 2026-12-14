@@ -1,11 +1,11 @@
-id = "jungbl33/jmap-mail"
-name = "JMAP Mail"
+id = "jungbl33/jmap-mail-notifier"
+name = "JMAP Mail Notifier"
 version = "1.0.0"
 plugin_api = 56
 author = "jungbl33"
 license = "BlueOak-1.0.0"
 icon = "mail"
-description = "JMAP email notifications and unread inbox panel with live SSE push and persistent catch-up."
+description = "New-mail notifications, unread badge, and quick triage for JMAP servers. Opens your mail app or webmail to read."
 tags = ["bar", "panel", "service", "network", "productivity"]
 dependencies = []
 
@@ -81,7 +81,6 @@ max = 100
 [[setting]]
 key = "open_command"
 type = "string"
-advanced = true
 label_key = "settings.open_command.label"
 description_key = "settings.open_command.description"
 default = ""

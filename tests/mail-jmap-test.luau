@@ -316,27 +316,43 @@ end
 local function mountPanel(host)
 	local screen = { closes = 0 }
 	local ui = setmetatable({}, {
-		__index = function()
+		__index = function(self, kind)
 			return function(props, children)
-				return { props = props, children = children or {} }
+				return { kind = kind, props = props, children = children or {} }
 			end
 		end,
 	})
-	host.formatTime = function()
-		return "12:00"
+	host.formatTime = function(fmt, ts)
+		if fmt == "%Y-%m-%d %H:%M" then
+			return "2026-12-01 12:00"
+		elseif fmt == "%Y-%m-%d" then
+			return "2026-12-01"
+		elseif fmt == "%H:%M" then
+			return "12:00"
+		end
+		return "Dec 01"
 	end
 	local view = panelLib.createPanel(host, ui, {
 		close = function()
 			screen.closes += 1
 		end,
 		render = function(tree)
+			screen.root = tree
 			screen.clicks = {}
 			screen.namedClicks = {}
 			screen.text = {}
+			screen.nodes = {}
+			screen.labels = {}
 			local function visit(node)
 				local props = node.props
+				if props.key then
+					screen.nodes[props.key] = node
+				end
 				if props.text then
 					screen.text[props.text] = true
+					if node.kind == "label" then
+						screen.labels[props.text] = props
+					end
 				end
 				if type(props.onClick) == "function" then
 					screen.clicks[props.key or props.text] = props.onClick
@@ -445,12 +461,18 @@ runTest("protocol-utilities-and-sse-cap", function()
 	assertEq(protocol.parseIsoTimestamp("2026-12-01T10:00:00BOGUS"), nil, "rejects unrecognized timezone suffix")
 	assertEq(protocol.parseIsoTimestamp("2026-12-01T10:00:00+25:00"), nil, "rejects out-of-range hour offset")
 
-	-- Surrogate HTML entities must not emit invalid UTF-8.
-	local strippedSurrogate = protocol.stripHtmlToText("ok &#55296; &#xDFFF; end")
-	assertEq(strippedSurrogate, "ok &#55296; &#xDFFF; end", "surrogate entities stay literal instead of invalid UTF-8")
+	-- formatEmailListItem preserves full RFC 8621 256-char preview and up to 200-char subject.
+	local preview256 = string.rep("p", 256)
+	local preview300 = string.rep("p", 300)
+	local subj200 = string.rep("s", 200)
+	local item256 = protocol.formatEmailListItem(makeEmail({ id = "m256", subject = subj200, preview = preview256 }))
+	assertEq(#item256.preview, 256, "256-char RFC 8621 preview is not truncated")
+	assertEq(#item256.subject, 200, "200-char subject is preserved for inline expansion")
+	local item300 = protocol.formatEmailListItem(makeEmail({ id = "m300", subject = "x", preview = preview300 }))
+	assertEq(#item300.preview, 256, "preview above 256 chars truncates cleanly at 256")
 end)
 
--- Quote-aware external command parsing without invoking a shell
+-- Quote-aware external command parsing without invoking a shell, plus single https:// auto-wrapping
 runTest("open-command-parsing-and-quoting", function()
 	assertEq(protocol.parseOpenCommand("", "M1"), nil, "empty command returns nil")
 	assertEq(protocol.parseOpenCommand("   ", nil), nil, "whitespace command returns nil")
@@ -459,21 +481,58 @@ runTest("open-command-parsing-and-quoting", function()
 	assertEq(protocol.parseOpenCommand("cmd\nnewline", nil), nil, "control character rejected")
 
 	assertEq(json.encode(protocol.parseOpenCommand("thunderbird", "M1")), '["thunderbird"]')
+	assertEq(json.encode(protocol.parseOpenCommand("thunderbird", nil)), '["thunderbird"]')
+	assertEq(
+		json.encode(protocol.parseOpenCommand("xdg-terminal-exec -- aerc", nil)),
+		'["xdg-terminal-exec","--","aerc"]'
+	)
+	assertEq(
+		json.encode(protocol.parseOpenCommand("https://app.fastmail.com/mail/Inbox/", nil)),
+		'["xdg-open","https://app.fastmail.com/mail/Inbox/"]',
+		"single https:// URL auto-wraps with xdg-open"
+	)
+	assertEq(
+		json.encode(protocol.parseOpenCommand("https://app.fastmail.com/mail/Inbox/", "M1")),
+		'["xdg-open","https://app.fastmail.com/mail/Inbox/"]',
+		"single https:// URL auto-wraps with email id present"
+	)
+	assertEq(
+		json.encode(protocol.parseOpenCommand("https://webmail.example/view?id={id}", "M123")),
+		'["xdg-open","https://webmail.example/view?id=M123"]',
+		"single https:// URL with {id} auto-wraps after substitution"
+	)
+	assertEq(
+		protocol.parseOpenCommand("https://webmail.example/view?id={id}", nil),
+		nil,
+		"URL template with {id} refuses nil emailId to avoid broken URL"
+	)
+	assertEq(
+		json.encode(protocol.parseOpenCommand("http://insecure.example/", nil)),
+		'["http://insecure.example/"]',
+		"non-HTTPS token is not auto-wrapped with xdg-open"
+	)
 	assertEq(
 		json.encode(protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", "M123")),
 		'["xdg-open","https://webmail.example/inbox/M123"]'
 	)
 	assertEq(
-		json.encode(protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", nil)),
-		'["xdg-open","https://webmail.example/inbox/"]'
+		protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", nil),
+		nil,
+		"explicit xdg-open URL template with {id} refuses nil emailId"
 	)
 	assertEq(
 		json.encode(protocol.parseOpenCommand("mail-opener -- {id}", "-p")),
 		'["mail-opener","--","-p"]'
 	)
 	assertEq(
-		json.encode(protocol.parseOpenCommand("mail-opener -- {id}", nil)),
-		'["mail-opener"]'
+		protocol.parseOpenCommand("mail-opener -- {id}", nil),
+		nil,
+		"custom opener with {id} refuses nil emailId"
+	)
+	assertEq(
+		protocol.parseOpenCommand("{id}", "M1"),
+		nil,
+		"bare {id} cannot become executable argv[1]"
 	)
 	assertEq(
 		json.encode(protocol.parseOpenCommand('"/opt/My Mail/open" \'--flag\' "{id}"', "M42")),
@@ -498,7 +557,7 @@ runTest("unconfigured-and-invalid-config-states", function()
 	assertEq(env.httpCalls(), 0, "unconfigured does not poll or retry")
 
 	local screen = mountPanel(env.host)
-	assert(screen.text["Configure JMAP Mail"], "panel prompts user to configure plugin")
+	assert(screen.text["Configure JMAP Mail Notifier"], "panel prompts user to configure plugin")
 	assert(screen.namedClicks["onOpenSettingsClicked"], "panel exposes Open settings action")
 	screen.view.onOpenSettingsClicked()
 	assertEq(env.openedSettingsCount(), 1, "Open settings button invokes noctalia.openSettings()")
@@ -524,7 +583,7 @@ runTest("unconfigured-and-invalid-config-states", function()
 	assertEq(env.sharedState.account, "alice@example.com", "derives account name from JMAP session")
 end)
 
--- First-run bootstrap without spamming old mail, SSE notifications, and default in-panel click
+-- First-run bootstrap without spamming old mail, SSE notifications, and panel/external click handoff
 runTest("bootstrap-and-sse-realtime-notifications", function()
 	local env = makeMockHost({})
 
@@ -627,18 +686,16 @@ runTest("bootstrap-and-sse-realtime-notifications", function()
 	assertEq(#env.notifications, 1, "only unread Inbox mail notified")
 	assertEq(env.notifications[1].summary, "Carol", "sender summary")
 	assertEq(env.notifications[1].body, "Welcome to JMAP\nHello from JMAP", "subject + preview body")
-	assertEq(env.notifications[1].options.actions[1].label, "Read message", "default toast label when open_command empty")
+	assertEq(env.notifications[1].options.actions[1].label, "Open inbox", "default toast label when open_command empty")
+	assertEq(#env.notifications[1].options.actions, 2, "writable account includes mark-read toast action")
+	assertEq(env.notifications[1].options.actions[2].id, "mark-read", "second toast action id")
+	assertEq(env.notifications[1].options.actions[2].label, "Mark read", "second toast action label")
 
-	-- Default behavior (open_command empty): clicking toast toggles panel and queues message selection.
+	-- Default behavior (open_command empty): clicking toast toggles panel directly.
 	clickNotification(svc, env.notifications[1])
 	assertEq(#env.ranAsync, 0, "no external process spawned when open_command empty")
 	assertEq(#env.toggledPanels, 1, "toast opens inbox panel directly")
-	assertEq(env.toggledPanels[1], "jungbl33/jmap-mail:inbox-panel", "targets exact panel id")
-	assertEq(env.sharedState.open_email_request.id, "m-new", "queues notified email for panel selection")
-
-	-- Opening panel consumes open_email_request and selects m-new immediately.
-	local screen = mountPanel(env.host)
-	assert(screen.text["Welcome to JMAP"], "panel opened directly to the notified email detail")
+	assertEq(env.toggledPanels[1], "jungbl33/jmap-mail-notifier:inbox-panel", "targets exact panel id")
 
 	-- When open_command IS configured, clicking runs it directly without shell.
 	env.setConfigValue("open_command", "my-mail-client -- {id}")
@@ -1150,9 +1207,10 @@ runTest("max-notifications-per-sync-summary", function()
 	assertEq(#env.notifications, 1, "maxPerSync = 1 emits 1 summary notification, not 2")
 	assertEq(env.notifications[1].summary, "alice@example.com", "summary uses session account name")
 	assertEq(env.notifications[1].body, "2 unread emails in Inbox", "maxPerSync = 1 summary text")
+	assertEq(#env.notifications[1].options.actions, 1, "summary toast never exposes mark-read")
 	clickNotification(svc, env.notifications[1])
 	assertEq(#env.toggledPanels, 1, "summary toast opens inbox panel")
-	assertEq(env.toggledPanels[1], "jungbl33/jmap-mail:inbox-panel", "targets exact inbox-panel ID")
+	assertEq(env.toggledPanels[1], "jungbl33/jmap-mail-notifier:inbox-panel", "targets exact inbox-panel ID")
 	local saved = json.decode(env.files["/mock-data/state.json"])
 	assertEq(#saved.notifiedIds, 2, "summary marks all email ids")
 end)
@@ -1400,239 +1458,6 @@ runTest("unread-emails-ordering-and-clear", function()
 	assertEq(#env.sharedState.inbox.emails, 0, "unread_emails cleared when unread total drops to 0")
 end)
 
--- body_request plain/HTML extraction and client-side caching
-runTest("body-request-extraction-and-cache", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s200"),
-	}, { deferHttp = true })
-
-	env.setJmapHandler(function(firstMethod, payload)
-		if firstMethod == "Email/changes" then
-			return emptyChangesOk("s200")
-		elseif firstMethod == "Email/get" then
-			local targetId = payload.methodCalls[1][2].ids[1]
-			if targetId == "m-plain" then
-				return jmapOk({
-					{
-						"Email/get",
-						{
-							list = {
-								{
-									id = "m-plain",
-									subject = "Plain Subject",
-									from = { { name = "Sender One", email = "one@example.com" } },
-									to = { { name = "Alice", email = "alice@example.com" } },
-									receivedAt = "2026-12-01T10:00:00Z",
-									textBody = { { partId = "p1", type = "text/plain" } },
-									bodyValues = {
-										p1 = { value = "Hello plain\r\nLine two" },
-									},
-								},
-							},
-						},
-						"body",
-					},
-				})
-			elseif targetId == "m-html" then
-				return jmapOk({
-					{
-						"Email/get",
-						{
-							list = {
-								{
-									id = "m-html",
-									subject = "HTML Subject",
-									from = { { email = "html@example.com" } },
-									receivedAt = "2026-12-01T11:00:00Z",
-									htmlBody = { { partId = "h1", type = "text/html" } },
-									bodyValues = {
-										h1 = {
-											value = "<style>body{display:none}</style><p>Hello&nbsp;<b>World</b> &amp; &lt;tag&gt;</p><p>It&#39;s clean</p>",
-										},
-									},
-								},
-							},
-						},
-						"body",
-					},
-				})
-			end
-		end
-		error("unexpected body test request: " .. tostring(firstMethod))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	env.flushNextHttp() -- session
-	env.flushNextHttp() -- startup sync
-
-	local callsBeforeBody = env.httpCalls()
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-plain", requestedAt = 1 })
-	assertEq(env.sharedState.email_body.status, "loading", "publishes loading before http completes")
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.status, "ready", "plain body loaded")
-	assertEq(env.sharedState.email_body.text, "Hello plain\nLine two", "normalizes CRLF plain text body")
-	assertEq(env.sharedState.email_body.to, "Alice <alice@example.com>", "formats recipient header")
-	assertEq(env.httpCalls(), callsBeforeBody + 1, "one HTTP call for uncached m-plain")
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-html", requestedAt = 2 })
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.status, "ready", "html body loaded")
-	assertEq(env.sharedState.email_body.text, "Hello World & <tag>\n\nIt's clean", "strips HTML body cleanly")
-
-	local callsBeforeCached = env.httpCalls()
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-plain", requestedAt = 3 })
-	assertEq(env.httpCalls(), callsBeforeCached, "cached m-plain emits no HTTP request")
-	assertEq(env.sharedState.email_body.id, "m-plain", "cached email_body restored")
-end)
-
--- body_request stale drop (including A -> B -> A same-ID race) and HTTP error handling
-runTest("body-request-stale-same-id-and-error", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s200"),
-	}, { deferHttp = true })
-
-	local failBody = false
-	env.setJmapHandler(function(firstMethod)
-		if firstMethod == "Email/changes" then
-			return emptyChangesOk("s200")
-		elseif firstMethod == "Email/get" then
-			if failBody then
-				return { ok = false, status = 500, body = "" }
-			end
-			return jmapOk({
-				{ "Email/get", { list = { { id = "m-a", preview = "default" } } }, "body" },
-			})
-		end
-		error("unexpected method: " .. tostring(firstMethod))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	env.flushNextHttp()
-	env.flushNextHttp()
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-a", requestedAt = 1 })
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-b", requestedAt = 2 })
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-a", requestedAt = 3 })
-
-	env.flushNextHttp(jmapOk({
-		{ "Email/get", { list = { { id = "m-a", preview = "stale-a-v1" } } }, "body" },
-	}))
-	assertEq(env.sharedState.email_body.id, "m-a", "active email stays m-a")
-	assertEq(env.sharedState.email_body.status, "loading", "earlier stale response for same id m-a dropped")
-
-	env.flushNextHttp(jmapOk({
-		{ "Email/get", { list = { { id = "m-b", preview = "stale-b" } } }, "body" },
-	}))
-	assertEq(env.sharedState.email_body.status, "loading", "superseded m-b response dropped")
-
-	env.flushNextHttp(jmapOk({
-		{ "Email/get", { list = { { id = "m-a", preview = "fresh-a-v3" } } }, "body" },
-	}))
-	assertEq(env.sharedState.email_body.status, "ready", "latest m-a response accepted")
-	assertEq(env.sharedState.email_body.text, "fresh-a-v3", "fresh m-a body published")
-
-	failBody = true
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-err", requestedAt = 4 })
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.id, "m-err", "error state targets active email")
-	assertEq(env.sharedState.email_body.status, "error", "HTTP failure publishes body error status")
-end)
-
--- body_request cancels on suspend and rejects new requests while suspended
-runTest("body-request-suspend-cancellation-and-guard", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s200"),
-	}, { deferHttp = true })
-
-	env.setJmapHandler(function(firstMethod)
-		if firstMethod == "Email/changes" then
-			return emptyChangesOk("s200")
-		elseif firstMethod == "Email/get" then
-			return jmapOk({
-				{ "Email/get", { list = { { id = "m-suspend", preview = "late" } } }, "body" },
-			})
-		end
-		error("unexpected method: " .. tostring(firstMethod))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	env.flushNextHttp()
-	env.flushNextHttp()
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-suspend", requestedAt = 1 })
-	assertEq(env.sharedState.email_body.status, "loading", "m-suspend enters loading")
-	svc.onSuspend()
-	assertEq(env.sharedState.email_body.id, "m-suspend", "suspend error targets in-flight email")
-	assertEq(env.sharedState.email_body.status, "error", "suspend cancels in-flight body instead of stranding loading")
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.status, "error", "late response after suspend stays dropped")
-
-	local callsWhileSuspended = env.httpCalls()
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-new-while-suspended", requestedAt = 2 })
-	assertEq(env.httpCalls(), callsWhileSuspended, "body_request while suspended issues zero HTTP calls")
-	assertEq(env.pendingHttpCount(), 0, "no deferred HTTP request queued while suspended")
-	assertEq(env.sharedState.email_body.id, "m-new-while-suspended", "suspended body error targets requested email")
-	assertEq(env.sharedState.email_body.status, "error", "suspended body_request publishes error immediately")
-	assertEq(env.sharedState.email_body.error, "service suspended", "suspended body_request explains reason")
-end)
-
--- HTTP 401/403 during body_request leaves "connected" and schedules token/session recovery
-runTest("body-request-401-recovery", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s220"),
-	}, { deferHttp = true })
-
-	local lastAuthHeader = nil
-	local rejectBodyAuth = true
-	env.setHttpHandler(function(req)
-		local authHdr = findAuthHeader(req.headers)
-		if authHdr ~= nil then
-			lastAuthHeader = authHdr
-		end
-		if req.method == "GET" then
-			return nil
-		end
-		local payload = json.decode(req.body)
-		local firstMethod = payload.methodCalls[1][1]
-		if firstMethod == "Email/changes" then
-			return emptyChangesOk("s220")
-		elseif firstMethod == "Email/get" and rejectBodyAuth then
-			return { ok = true, status = 401, body = "" }
-		end
-		error("unexpected request: " .. tostring(firstMethod))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	env.flushNextHttp()
-	env.flushNextHttp()
-	assertEq(env.sharedState.status, "connected", "starts connected before body 401")
-	assert(env.getStream() ~= nil, "SSE stream active before body 401")
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-401", requestedAt = 1 })
-	env.flushNextHttp()
-
-	assertEq(env.sharedState.email_body.id, "m-401", "body error targets rejected email")
-	assertEq(env.sharedState.email_body.status, "error", "body 401 publishes error status")
-	assert(env.getStream() == nil, "body 401 tears down SSE stream")
-	assertEq(env.sharedState.status, "retrying", "body 401 leaves connected and schedules retry")
-
-	env.files[DEFAULT_TOKEN_PATH] = "jmap-rotated-token\n"
-	rejectBodyAuth = false
-	env.advanceMs(2000)
-	svc.update()
-	env.flushNextHttp()
-	env.flushNextHttp()
-
-	assertEq(lastAuthHeader, "Authorization: Bearer jmap-rotated-token", "recovery sync reloads rotated token")
-	assertEq(env.sharedState.status, "connected", "service recovers to connected after backoff")
-	assert(env.getStream() ~= nil, "SSE stream reopens after auth recovery")
-end)
-
 -- Synchronous SSE 401 between changes pages aborts pagination until the first retry.
 runTest("sync-sse-401-aborts-followup", function()
 	local env = makeMockHost({
@@ -1809,8 +1634,8 @@ runTest("state-store-retries-after-save-failure", function()
 	assertEq(savedAfterRetry.emailState, "s601", "dirty flag preserved across failed save and flushed on next sync")
 end)
 
--- onResume cancels in-flight body_request and onExit invalidates in-flight sync callbacks
-runTest("on-resume-cancels-body-and-on-exit-invalidates-inflight", function()
+-- onResume clears in-flight mark-read state and onExit invalidates in-flight sync callbacks
+runTest("on-resume-clears-marking-and-on-exit-invalidates-inflight", function()
 	local env = makeMockHost({
 		["/mock-data/state.json"] = makePersistedState("s700"),
 	}, { deferHttp = true })
@@ -1831,10 +1656,12 @@ runTest("on-resume-cancels-body-and-on-exit-invalidates-inflight", function()
 				{ "Email/query", { ids = { "m-exit" }, total = 1 }, "u" },
 				{ "Email/get", { list = {} }, "ug" },
 			})
-		elseif firstMethod == "Email/get" then
-			return jmapOk({
-				{ "Email/get", { list = { { id = "m-resume", preview = "stale body" } } }, "body" },
-			})
+		elseif firstMethod == "Email/set" then
+			return {
+				ok = true,
+				status = 200,
+				body = '{"methodResponses":[["Email/set",{"updated":{"m-resume":null},"newState":"s702"},"mr"]]}',
+			}
 		end
 		error("unexpected method: " .. tostring(firstMethod))
 	end)
@@ -1844,14 +1671,11 @@ runTest("on-resume-cancels-body-and-on-exit-invalidates-inflight", function()
 	env.flushNextHttp()
 	env.flushNextHttp(emptyChangesOk("s700"))
 
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-resume", requestedAt = 1 })
-	assertEq(env.sharedState.email_body.status, "loading", "body request starts loading")
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-resume", requestedAt = 1 })
+	assertEq(env.sharedState.marking_ids["m-resume"], true, "mark-read marks row in flight")
 	svc.onResume()
-	assertEq(env.sharedState.email_body.id, "m-resume", "onResume cancels in-flight email body")
-	assertEq(env.sharedState.email_body.status, "error", "onResume moves in-flight body out of loading")
-	assertEq(env.sharedState.email_body.error, "service resuming", "onResume publishes resume cancel reason")
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.status, "error", "stale body response after onResume stays dropped")
+	assertEq(env.sharedState.marking_ids["m-resume"], nil, "onResume clears in-flight marking state")
+	env.flushNextHttp() -- stale Email/set response dropped cleanly
 
 	assertEq(env.pendingHttpCount(), 1, "resume sync is in flight before onExit")
 	svc.onExit()
@@ -1862,45 +1686,7 @@ runTest("on-resume-cancels-body-and-on-exit-invalidates-inflight", function()
 	assert(env.getStream() == nil, "onExit prevents late sync from opening SSE stream")
 end)
 
--- body_request accepts distinct email IDs within the same millisecond and deduplicates exact repeats
-runTest("body-request-same-timestamp-distinct-id", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s710"),
-	}, { deferHttp = true })
-
-	env.setJmapHandler(function(firstMethod, payload)
-		if firstMethod == "Email/changes" then
-			return emptyChangesOk("s710")
-		elseif firstMethod == "Email/get" then
-			local id = payload.methodCalls[1][2].ids[1]
-			return jmapOk({
-				{ "Email/get", { list = { { id = id, preview = "body-" .. id } } }, "body" },
-			})
-		end
-		error("unexpected method: " .. tostring(firstMethod))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	env.flushNextHttp()
-	env.flushNextHttp()
-
-	local callsBefore = env.httpCalls()
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-1", requestedAt = 500 })
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-2", requestedAt = 500 })
-	assertEq(env.httpCalls(), callsBefore + 2, "distinct email id at identical timestamp is not dropped")
-
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-2", requestedAt = 500 })
-	assertEq(env.httpCalls(), callsBefore + 2, "exact duplicate id+timestamp is deduplicated")
-
-	env.flushNextHttp()
-	env.flushNextHttp()
-	assertEq(env.sharedState.email_body.id, "m-2", "second same-ms email wins")
-	assertEq(env.sharedState.email_body.status, "ready", "second same-ms email finishes loading")
-	assertEq(env.sharedState.email_body.text, "body-m-2", "second same-ms email body published")
-end)
-
--- Switching auth config clears prior account unread state and body cache
+-- Switching auth config clears prior account unread state, write flags, and in-flight marking state
 runTest("config-switch-clears-stale-unread-state", function()
 	local env = makeMockHost({
 		["/mock-data/state.json"] = makePersistedState("s720"),
@@ -1931,10 +1717,8 @@ runTest("config-switch-clears-stale-unread-state", function()
 					"ug",
 				},
 			})
-		elseif firstMethod == "Email/get" then
-			return jmapOk({
-				{ "Email/get", { list = { { id = "m-acct-a", preview = "secret body A" } } }, "body" },
-			})
+		elseif firstMethod == "Email/set" then
+			return { ok = true, status = 403, body = "" }
 		end
 		error("unexpected method: " .. tostring(firstMethod))
 	end)
@@ -1943,22 +1727,25 @@ runTest("config-switch-clears-stale-unread-state", function()
 	svc.init()
 	env.flushNextHttp()
 	env.flushNextHttp()
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-acct-a", requestedAt = 1 })
-	env.flushNextHttp()
 	assertEq(env.sharedState.inbox.count, 3, "Account A unread count populated")
 	assertEq(#env.sharedState.inbox.emails, 1, "Account A unread list populated")
-	assertEq(env.sharedState.email_body.text, "secret body A", "Account A body loaded before switching")
+	assertEq(env.sharedState.can_write, true, "Account A starts writable")
+
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-acct-a", requestedAt = 1 })
+	env.flushNextHttp()
+	assertEq(env.sharedState.can_write, false, "write 403 latches can_write false")
+	assert(env.sharedState.write_notice ~= "", "write 403 sets notice")
 
 	env.files["/mock-secrets/jmap-token-b"] = "jmap-acct-b\n"
 	env.setConfigValue("token_file", "/mock-secrets/jmap-token-b")
 	svc.onConfigChanged()
 	assertEq(env.sharedState.inbox.count, 0, "onConfigChanged clears previous unread_count")
 	assertEq(#env.sharedState.inbox.emails, 0, "onConfigChanged clears previous unread_emails")
-	assertEq(env.sharedState.email_body.id, "", "onConfigChanged clears previous ready email_body")
+	assertEq(env.sharedState.can_write, false, "onConfigChanged resets can_write until new session loads")
+	assertEq(env.sharedState.write_notice, "", "onConfigChanged clears previous write_notice")
 
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m-acct-a", requestedAt = 2 })
-	assertEq(env.sharedState.email_body.status, "loading", "same email ID requires a fresh read under the new config")
-	assertEq(env.sharedState.email_body.text, nil, "loading must not expose Account A's cached body")
+	env.flushNextHttp() -- new session for Account B
+	assertEq(env.sharedState.can_write, true, "new session re-initializes can_write")
 end)
 
 -- Protocol parsers reject empty state strings and malformed JMAP responses
@@ -2082,7 +1869,7 @@ runTest("bearer-tokens-require-absolute-HTTPS", function()
 	end
 end)
 
-runTest("complete-created-coverage-and-body-identity", function()
+runTest("complete-created-coverage", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("before") })
 	local result = { list = { makeEmail({ id = "a" }) } }
 	env.setJmapHandler(function()
@@ -2100,12 +1887,6 @@ runTest("complete-created-coverage-and-body-identity", function()
 	svc.onIpc("refresh")
 	assertEq(#env.notifications, 1)
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "after")
-	assertEq(
-		protocol.parseEmailBodyResponse({
-			{ "Email/get", { list = { makeEmail({ id = "wrong" }) } }, "body" },
-		}, "requested"),
-		nil
-	)
 end)
 
 runTest("partial-unread-pair-does-not-mix-snapshots", function()
@@ -2356,12 +2137,22 @@ runTest("lost-HTTP-callback-times-out-and-late-result-is-ignored", function()
 	env.flushNextHttp(emptyChangesOk("recovered"))
 	assertEq(env.sharedState.status, "connected")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "recovered")
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "m", requestedAt = 1 })
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m", requestedAt = 1 })
+	assertEq(env.sharedState.marking_ids.m, true, "mark-read request marked in flight")
 	env.advanceMs(60000)
 	svc.update()
-	assertEq(env.sharedState.email_body.status, "error")
-	env.flushNextHttp(jmapOk({ { "Email/get", { list = { { id = "m", preview = "late" } } }, "body" } }))
-	assertEq(env.sharedState.email_body.status, "error")
+	assertEq(env.sharedState.marking_ids.m, nil, "timed-out mark-read clears in-flight state")
+	assertEq(env.sharedState.write_notice, "Mark as read timed out", "timed-out mark-read publishes notice")
+	assertEq(env.sharedState.can_write, true, "timeout does not falsely latch read-only")
+	assertEq(env.pendingHttpCount(), 2, "timeout triggers reconciliation sync alongside hung write")
+	env.flushNextHttp({
+		ok = true,
+		status = 200,
+		body = '{"methodResponses":[["Email/set",{"notUpdated":{"m":{"type":"forbidden"}}},"mr"]]}',
+	})
+	assertEq(env.sharedState.can_write, true, "late response from timed-out write is ignored")
+	env.flushNextHttp(emptyChangesOk("recovered"))
+	assertEq(env.sharedState.write_notice, "", "successful reconciliation sync clears transient timeout notice")
 end)
 
 runTest("SSE-heartbeat-extends-idle-deadline", function()
@@ -2426,20 +2217,25 @@ runTest("transient-state-read-and-directory-loss-retry-without-bootstrap", funct
 	assertEq(json.decode(env.files[path]).emailState, "updated", "dirty save retries at unchanged cursor")
 end)
 
-runTest("reject-wrong-account-even-when-body-id-matches", function()
+runTest("reject-wrong-account-on-email-set", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	env.setJmapHandler(function(method)
 		if method == "Email/changes" then
 			return emptyChangesOk("s0")
 		end
 		return jmapOk({
-			{ "Email/get", { accountId = "other", list = { { id = "same", preview = "private" } } }, "body" },
+			{ "Email/set", { accountId = "other", updated = {} }, "mr" },
 		})
 	end)
 	createService(env.host).init()
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "same", requestedAt = 1 })
-	assertEq(env.sharedState.email_body.status, "error")
-	assertEq(env.sharedState.email_body.text, nil)
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "same", requestedAt = 1 })
+	assertEq(env.sharedState.status, "connected", "wrong-account Email/set preserves session")
+	assertEq(env.sharedState.can_write, true, "wrong-account Email/set does not latch read-only")
+	assertEq(env.sharedState.marking_ids.same, nil, "wrong-account Email/set clears marking state")
+	assert(
+		string.find(env.sharedState.write_notice, "unexpected JMAP response account", 1, true) ~= nil,
+		"surfaces wrong-account rejection"
+	)
 end)
 
 runTest("unsupported-or-unowned-cursors-cannot-seed-changes", function()
@@ -2458,7 +2254,7 @@ runTest("unsupported-or-unowned-cursors-cannot-seed-changes", function()
 	end
 end)
 
-runTest("panel-account-switch-invalidates-same-id-bodies-and-captured-actions", function()
+runTest("panel-account-switch-invalidates-captured-actions-and-notifications", function()
 	local env = makeMockHost(
 		{ ["/mock-data/state.json"] = makePersistedState("s") },
 		{ deferHttp = true, config = { open_command = "mail-opener -- {id}" } }
@@ -2474,52 +2270,41 @@ runTest("panel-account-switch-invalidates-same-id-bodies-and-captured-actions", 
 		{ "Email/get", { list = { old } }, "ug" },
 	}))
 	local screen = mountPanel(env.host)
-	local selectOld = screen.clicks.same
-	local openOld = screen.clicks["open-same"]
-	selectOld()
-	assert(screen.text["Loading message…"])
-	local openDetail = screen.clicks["Open mail"]
-	env.flushNextHttp(jmapOk({ { "Email/get", { list = { { id = "same", preview = "body A" } } }, "body" } }))
-	assert(screen.text["body A"])
-	local generation = env.sharedState.inbox.generation
+	local clickOldRow = screen.clicks.same
+	local markOldRead = screen.clicks["mark-read-same"]
+	assert(clickOldRow ~= nil and markOldRead ~= nil, "row click and mark-read action present")
+	assertEq(screen.nodes["open-same"], nil, "per-row external-link button is removed")
+
 	env.getStream().close({ status = 401 })
-	assert(not screen.text["private A"] and not screen.text["body A"] and not screen.text["Loading message…"])
-	-- The body consumer initiates session discovery before the retrying sync joins it.
-	env.host.state.set("body_request", { generation = env.sharedState.inbox.generation, id = "same", requestedAt = 2 })
+	assert(not screen.text["private A"], "auth rejection clears previous account rows")
 	env.advanceMs(2000)
 	svc.update()
-	assertEq(env.pendingHttpCount(), 1, "body and sync share the session fetch")
 	local session = json.decode(DEFAULT_SESSION_JSON)
 	session.primaryAccounts[protocol.JMAP_MAIL] = "uB"
 	session.accounts.uB = { name = "bob@example.com" }
 	env.flushNextHttp({ ok = true, status = 200, body = json.encode(session) })
-	assertEq(env.pendingHttpCount(), 1, "only mailbox lookup proceeds under the new account")
 	env.flushNextHttp(jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } }))
 	env.flushNextHttp(scanQueryPage({ ids = { "same" }, total = 1, position = 0, queryState = "q" }, "during"))
 	env.flushNextHttp(scanGetResult({ "same" }, "during"))
-	assert(screen.clicks.same and not screen.text["Loading message…"])
-	openOld()
-	selectOld()
-	openDetail()
+	assert(screen.clicks.same ~= nil, "new account row rendered")
+
+	clickOldRow()
+	markOldRead()
 	clickNotification(svc, env.notifications[1])
-	assertEq(#env.ranAsync, 0)
-	assertEq(env.pendingHttpCount(), 0)
-	screen.clicks.same()
-	assertEq(env.pendingHttpCount(), 1, "new account fetches its own body for the same id")
-	env.host.state.set("email_body", { generation = generation, id = "same", status = "ready", text = "stale A" })
-	assert(not screen.text["stale A"] and screen.text["Loading message…"])
-	env.flushNextHttp(jmapOk({ { "Email/get", { list = { { id = "same", preview = "body B" } } }, "body" } }))
-	assert(screen.text["body B"])
+	svc.onNotificationAction("mark-read", env.notifications[1].options.context)
+	assertEq(#env.ranAsync, 0, "stale row click and toast do not launch external command")
+	assertEq(env.pendingHttpCount(), 0, "stale mark-read closures and toasts issue no HTTP calls")
+
 	local runAsync = env.host.runAsync
 	env.host.runAsync = function()
 		return false
 	end
-	screen.clicks["Open mail"]()
+	screen.clicks.same()
 	assertEq(screen.closes, 0, "refused opener leaves panel open")
 	env.host.runAsync = runAsync
-	screen.clicks["Open mail"]()
-	assertEq(screen.closes, 1)
-	assertEq(env.ranAsync[1][3], "same")
+	screen.clicks.same()
+	assertEq(screen.closes, 1, "successful row opener closes panel")
+	assertEq(env.ranAsync[1][3], "same", "row click passes new account email id")
 end)
 
 runTest("bootstrap-failed-changes-does-not-persist-empty-history-or-spam", function()
@@ -2664,6 +2449,412 @@ runTest("zero-byte-state-file-recovers-via-bootstrap", function()
 	createService(env.host).init()
 	assertEq(env.sharedState.status, "connected")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s0")
+end)
+
+-- Email/set JSON null key-loss handling, single-item patch, toast mark-read, and cursor preservation
+runTest("mark-read-null-updated-success-and-cursor-preservation", function()
+	-- Verify raw JSON decode drops the key from {"m1": null}, and parser still treats it as success.
+	local decodedNull = json.decode('{"methodResponses":[["Email/set",{"updated":{"m1":null},"newState":"s11"},"mr"]]}')
+	assertEq(decodedNull.methodResponses[1][2].updated.m1, nil, "JSON null decodes to Lua nil, dropping key m1")
+	local okRes = protocol.parseEmailMarkReadResponse(decodedNull.methodResponses, "m1")
+	assertEq(okRes.ok, true, "updated: {m1: null} succeeds despite Lua key loss")
+	assertEq(okRes.readOnly, false)
+
+	local roMethod = protocol.parseEmailMarkReadResponse({
+		{ "error", { type = "accountReadOnly", description = "read-only account" }, "mr" },
+	}, "m1")
+	assertEq(roMethod.ok, false)
+	assertEq(roMethod.readOnly, true, "accountReadOnly method error flags readOnly")
+
+	local forbSet = protocol.parseEmailMarkReadResponse({
+		{ "Email/set", { notUpdated = { m1 = { type = "forbidden" } } }, "mr" },
+	}, "m1")
+	assertEq(forbSet.ok, false)
+	assertEq(forbSet.readOnly, true, "notUpdated forbidden flags readOnly")
+
+	local nfSet = protocol.parseEmailMarkReadResponse({
+		{ "Email/set", { notUpdated = { m1 = { type = "notFound" } } }, "mr" },
+	}, "m1")
+	assertEq(nfSet.ok, false)
+	assertEq(nfSet.readOnly, false, "notFound does not flag readOnly")
+
+	-- End-to-end: panel mark-read + concurrent arrival must NOT be skipped by Email/set.newState.
+	local env = makeMockHost({
+		["/mock-data/state.json"] = makePersistedState("s10"),
+	}, { config = { open_command = "https://app.fastmail.com/mail/Inbox/" } })
+
+	local m1 = makeEmail({ id = "m1", subject = "First", from = { { name = "One" } } })
+	local m2 = makeEmail({ id = "m2", subject = "Concurrent arrival", from = { { name = "Two" } } })
+	local phase = "init"
+	local seenSetPayloads = {}
+	local seenSinceStates = {}
+
+	env.setJmapHandler(function(firstMethod, payload)
+		if firstMethod == "Email/changes" then
+			table.insert(seenSinceStates, payload.methodCalls[1][2].sinceState)
+			if phase == "init" then
+				return jmapOk({
+					{ "Email/changes", { newState = "s10", hasMoreChanges = false, created = {} }, "c" },
+					{ "Email/get", { list = {} }, "g" },
+					{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
+					{ "Email/get", { list = { m1 } }, "ug" },
+				})
+			elseif phase == "after-m1" then
+				return jmapOk({
+					{ "Email/changes", { newState = "s12", hasMoreChanges = false, created = { "m2" } }, "c" },
+					{ "Email/get", { list = { m2 } }, "g" },
+					{ "Email/query", { ids = { "m2" }, total = 1 }, "u" },
+					{ "Email/get", { list = { m2 } }, "ug" },
+				})
+			elseif phase == "after-m2" then
+				return emptyChangesOk("s14")
+			end
+		elseif firstMethod == "Email/set" then
+			table.insert(seenSetPayloads, payload.methodCalls[1][2])
+			if payload.methodCalls[1][2].update.m1 ~= nil then
+				phase = "after-m1"
+				return {
+					ok = true,
+					status = 200,
+					body = '{"methodResponses":[["Email/set",{"updated":{"m1":null},"newState":"s11"},"mr"]]}',
+				}
+			elseif payload.methodCalls[1][2].update.m2 ~= nil then
+				phase = "after-m2"
+				return {
+					ok = true,
+					status = 200,
+					body = '{"methodResponses":[["Email/set",{"updated":{"m2":null},"newState":"s13"},"mr"]]}',
+				}
+			end
+		end
+		error("unexpected method: " .. tostring(firstMethod))
+	end)
+
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(env.sharedState.can_write, true)
+	assertEq(env.sharedState.inbox.count, 1)
+
+	local screen = mountPanel(env.host)
+	assert(screen.clicks["mark-read-m1"] ~= nil, "panel exposes mark-read button for writable account")
+	screen.clicks["mark-read-m1"]()
+
+	assertEq(#seenSetPayloads, 1, "issued one Email/set for m1")
+	assertEq(json.encode(seenSetPayloads[1].update), '{"m1":{"keywords/$seen":true}}', "patches only keywords/$seen")
+	assertEq(seenSinceStates[2], "s10", "Email/set.newState (s11) did NOT overwrite emailState cursor (s10)")
+	assertEq(#env.notifications, 1, "concurrent arrival m2 was notified instead of skipped")
+	assertEq(env.notifications[1].summary, "Two")
+	assertEq(env.notifications[1].options.actions[1].label, "Open mail", "configured opener toast label")
+	assertEq(env.notifications[1].options.actions[2].id, "mark-read", "toast exposes mark-read button")
+	assertEq(env.sharedState.inbox.count, 1)
+	assertEq(env.sharedState.inbox.emails[1].id, "m2", "m1 removed and m2 shown after sync")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s12")
+
+	-- Toast mark-read action marks m2 read without opening external client or panel.
+	svc.onNotificationAction("mark-read", env.notifications[1].options.context)
+	assertEq(#seenSetPayloads, 2, "toast mark-read issued Email/set for m2")
+	assertEq(json.encode(seenSetPayloads[2].update), '{"m2":{"keywords/$seen":true}}')
+	assertEq(seenSinceStates[3], "s12", "toast mark-read also preserved cursor s12")
+	assertEq(#env.ranAsync, 0, "toast mark-read does not spawn open_command")
+	assertEq(#env.toggledPanels, 0, "toast mark-read does not toggle panel")
+	assertEq(env.sharedState.inbox.count, 0, "inbox count drops to 0 after marking m2 read")
+	assertEq(next(env.sharedState.marking_ids), nil, "marking_ids empty after completion")
+end)
+
+-- Write permission refusals (HTTP 403, accountReadOnly, forbidden) preserve session/SSE/inbox and latch canWrite=false
+runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", function()
+	local refusalCases = {
+		{
+			name = "http-403",
+			response = { ok = true, status = 403, body = "" },
+		},
+		{
+			name = "jmap-accountReadOnly",
+			response = jmapOk({
+				{ "error", { type = "accountReadOnly", description = "Account is read-only" }, "mr" },
+			}),
+		},
+		{
+			name = "jmap-notUpdated-forbidden",
+			response = jmapOk({
+				{ "Email/set", { notUpdated = { m1 = { type = "forbidden" } } }, "mr" },
+			}),
+		},
+	}
+
+	for _, tc in ipairs(refusalCases) do
+		local env = makeMockHost({
+			["/mock-data/state.json"] = makePersistedState("s20"),
+		})
+		local m1 = makeEmail({ id = "m1", subject = "Keep visible", from = { { name = "Sender" } } })
+		local m2 = makeEmail({ id = "m2", subject = "Later arrival", from = { { name = "Later" } } })
+		local setCalls = 0
+		local syncStep = 0
+		env.setJmapHandler(function(firstMethod)
+			if firstMethod == "Email/changes" then
+				syncStep += 1
+				if syncStep == 1 then
+					return jmapOk({
+						{ "Email/changes", { newState = "s20", hasMoreChanges = false, created = {} }, "c" },
+						{ "Email/get", { list = {} }, "g" },
+						{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
+						{ "Email/get", { list = { m1 } }, "ug" },
+					})
+				end
+				return jmapOk({
+					{ "Email/changes", { newState = "s21", hasMoreChanges = false, created = { "m2" } }, "c" },
+					{ "Email/get", { list = { m2 } }, "g" },
+					{ "Email/query", { ids = { "m2", "m1" }, total = 2 }, "u" },
+					{ "Email/get", { list = { m2, m1 } }, "ug" },
+				})
+			elseif firstMethod == "Email/set" then
+				setCalls += 1
+				return tc.response
+			end
+			error("unexpected method in " .. tc.name .. ": " .. tostring(firstMethod))
+		end)
+
+		local svc = createService(env.host)
+		svc.init()
+		local streamBefore = env.getStream()
+		assert(streamBefore ~= nil, tc.name .. ": SSE active before mark-read")
+		local screen = mountPanel(env.host)
+		assert(screen.clicks["mark-read-m1"] ~= nil, tc.name .. ": mark-read visible initially")
+
+		screen.clicks["mark-read-m1"]()
+		assertEq(setCalls, 1, tc.name .. ": one Email/set sent")
+		assertEq(env.sharedState.status, "connected", tc.name .. ": status stays connected")
+		assertEq(env.getStream(), streamBefore, tc.name .. ": SSE stream stays alive")
+		assertEq(env.sharedState.inbox.count, 1, tc.name .. ": unread count preserved")
+		assertEq(#env.sharedState.inbox.emails, 1, tc.name .. ": unread list preserved")
+		assertEq(env.sharedState.can_write, false, tc.name .. ": can_write latched false")
+		assert(env.sharedState.write_notice ~= "", tc.name .. ": non-destructive notice set")
+		assertEq(screen.clicks["mark-read-m1"], nil, tc.name .. ": mark-read button hidden in panel")
+		assert(screen.text["Keep visible"], tc.name .. ": unread row stays visible in panel")
+		assert(screen.text[env.sharedState.write_notice], tc.name .. ": notice shown in panel")
+		assertEq(next(env.sharedState.marking_ids), nil, tc.name .. ": marking_ids cleared")
+
+		-- Extra request after latching issues zero HTTP calls.
+		env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m1", requestedAt = 999 })
+		assertEq(setCalls, 1, tc.name .. ": latched read-only blocks further Email/set calls")
+
+		-- Subsequent notifications continue normally without mark-read action, and read-only notice persists.
+		svc.onIpc("sync")
+		assertEq(#env.notifications, 1, tc.name .. ": notifications keep working after write refusal")
+		assertEq(#env.notifications[1].options.actions, 1, tc.name .. ": latched read-only hides toast mark-read")
+		assert(env.sharedState.write_notice ~= "", tc.name .. ": read-only notice persists across sync")
+	end
+
+	-- Toast-triggered write 403 emits one informational notice toast while preserving session.
+	local toastEnv = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s30") })
+	toastEnv.setJmapHandler(function(method)
+		if method == "Email/changes" then
+			return jmapOk({
+				{ "Email/changes", { newState = "s31", hasMoreChanges = false, created = { "m-toast" } }, "c" },
+				{ "Email/get", { list = { makeEmail({ id = "m-toast", subject = "Toast mail" }) } }, "g" },
+				{ "Email/query", { ids = { "m-toast" }, total = 1 }, "u" },
+				{ "Email/get", { list = { makeEmail({ id = "m-toast", subject = "Toast mail" }) } }, "ug" },
+			})
+		elseif method == "Email/set" then
+			return { ok = true, status = 403, body = "" }
+		end
+		error("unexpected method: " .. tostring(method))
+	end)
+	local toastSvc = createService(toastEnv.host)
+	toastSvc.init()
+	assertEq(#toastEnv.notifications, 1)
+	toastSvc.onNotificationAction("mark-read", toastEnv.notifications[1].options.context)
+	assertEq(toastEnv.sharedState.status, "connected", "toast write 403 preserves session")
+	assertEq(toastEnv.sharedState.can_write, false, "toast write 403 latches can_write false")
+	assertEq(#toastEnv.notifications, 2, "toast write 403 emits non-destructive info notification")
+
+	-- Transient HTTP 500 on Email/set does NOT latch read-only; HTTP 401 STILL invalidates auth.
+	local errEnv = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s40") })
+	local setStatus = 500
+	errEnv.setJmapHandler(function(method)
+		if method == "Email/changes" then
+			return emptyChangesOk("s40")
+		elseif method == "Email/set" then
+			return { ok = true, status = setStatus, body = "" }
+		end
+		error("unexpected method: " .. tostring(method))
+	end)
+	local errSvc = createService(errEnv.host)
+	errSvc.init()
+	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m500", requestedAt = 1 })
+	assertEq(errEnv.sharedState.status, "connected", "HTTP 500 on Email/set keeps session")
+	assertEq(errEnv.sharedState.can_write, true, "HTTP 500 on Email/set does NOT latch read-only")
+	assert(errEnv.sharedState.write_notice ~= "", "HTTP 500 surfaces transient error notice")
+
+	setStatus = 401
+	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m401", requestedAt = 2 })
+	assertEq(errEnv.sharedState.status, "retrying", "HTTP 401 on Email/set invalidates auth and schedules recovery")
+	assertEq(errEnv.getStream(), nil, "HTTP 401 on Email/set tears down SSE stream")
+	assertEq(next(errEnv.sharedState.marking_ids), nil, "HTTP 401 clears marking_ids")
+end)
+
+-- Session accounts[id].isReadOnly = true sets can_write = false and hides Mark as read everywhere
+runTest("session-is-read-only-hides-mark-read-and-resets-on-switch", function()
+	local roSession = json.decode(DEFAULT_SESSION_JSON)
+	roSession.accounts.u1234.isReadOnly = true
+	local parsedRo = protocol.parseSession(roSession, 300)
+	assertEq(parsedRo.isReadOnly, true, "parseSession reads accounts[id].isReadOnly = true")
+	local parsedRw = protocol.parseSession(json.decode(DEFAULT_SESSION_JSON), 300)
+	assertEq(parsedRw.isReadOnly, false, "parseSession defaults missing isReadOnly to false")
+
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s50") })
+	local isRo = true
+	local setCalls = 0
+	env.setHttpHandler(function(req)
+		if req.method == "GET" then
+			local sess = json.decode(DEFAULT_SESSION_JSON)
+			sess.accounts.u1234.isReadOnly = isRo
+			return { ok = true, status = 200, body = json.encode(sess) }
+		end
+		local payload = json.decode(req.body)
+		local firstMethod = payload.methodCalls[1][1]
+		if firstMethod == "Email/changes" then
+			local m = makeEmail({ id = "m-ro", subject = "Read-only mail" })
+			return jmapOk({
+				{ "Email/changes", { newState = "s51", hasMoreChanges = false, created = { "m-ro" } }, "c" },
+				{ "Email/get", { list = { m } }, "g" },
+				{ "Email/query", { ids = { "m-ro" }, total = 1 }, "u" },
+				{ "Email/get", { list = { m } }, "ug" },
+			})
+		elseif firstMethod == "Email/set" then
+			setCalls += 1
+			return { ok = true, status = 200, body = '{"methodResponses":[["Email/set",{"updated":{"m-ro":null}},"mr"]]}' }
+		end
+		error("unexpected method: " .. tostring(firstMethod))
+	end)
+
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(env.sharedState.can_write, false, "read-only session publishes can_write = false")
+	assertEq(#env.notifications, 1)
+	assertEq(#env.notifications[1].options.actions, 1, "read-only session omits mark-read toast action")
+
+	local screen = mountPanel(env.host)
+	assert(screen.text["Read-only mail"], "unread mail shown in read-only session")
+	assertEq(screen.clicks["mark-read-m-ro"], nil, "panel hides mark-read button when isReadOnly = true")
+
+	svc.onNotificationAction("mark-read", env.notifications[1].options.context)
+	assertEq(setCalls, 0, "read-only session ignores mark-read toast action")
+
+	-- Switching to writable token re-initializes can_write = true.
+	isRo = false
+	env.files["/mock-secrets/rw-token"] = "rw-secret\n"
+	env.setConfigValue("token_file", "/mock-secrets/rw-token")
+	svc.onConfigChanged()
+	assertEq(env.sharedState.can_write, true, "writable session publishes can_write = true")
+	assert(screen.clicks["mark-read-m-ro"] ~= nil, "panel shows mark-read button after switching to writable token")
+end)
+
+-- Panel list root flexGrow=1 scroll fix, inline expansion vs external https:// handoff, {id} header safety, and row disabling
+runTest("panel-scroll-flexgrow-inline-expand-and-external-handoff", function()
+	local env = makeMockHost({
+		["/mock-data/state.json"] = makePersistedState("s60"),
+	}, { deferHttp = true })
+
+	local longPreview = string.rep("A", 256)
+	local m1 = makeEmail({
+		id = "m1",
+		subject = "First subject",
+		from = { { name = "Alice" } },
+		preview = longPreview,
+		receivedAt = "2026-12-01T12:00:00Z",
+	})
+	local m2 = makeEmail({
+		id = "m2",
+		subject = "Second subject",
+		from = { { name = "Bob" } },
+		preview = "Short preview",
+		receivedAt = "2026-12-01T12:05:00Z",
+	})
+
+	local setStatus = 500
+	env.setJmapHandler(function(method)
+		if method == "Email/changes" then
+			return jmapOk({
+				{ "Email/changes", { newState = "s61", hasMoreChanges = false, created = { "m1" } }, "c" },
+				{ "Email/get", { list = { m1 } }, "g" },
+				{ "Email/query", { ids = { "m1", "m2" }, total = 2 }, "u" },
+				{ "Email/get", { list = { m1, m2 } }, "ug" },
+			})
+		elseif method == "Email/set" then
+			return { ok = true, status = setStatus, body = "" }
+		end
+		error("unexpected method: " .. tostring(method))
+	end)
+
+	local svc = createService(env.host)
+	svc.init()
+	local screen = mountPanel(env.host)
+	assertEq(screen.root.props.flexGrow, 0, "empty syncing view root uses flexGrow = 0")
+
+	env.flushNextHttp() -- session
+	env.flushNextHttp() -- initial sync
+
+	assertEq(screen.root.props.flexGrow, 1, "list view root column sets flexGrow = 1 so ui.scroll can scroll")
+	assertEq(screen.namedClicks["onOpenExternalClicked"], nil, "header external button hidden when open_command empty")
+
+	-- Empty open_command: row click toggles inline expansion (maxLines 2 -> 0, full timestamp, full 256-char preview).
+	assertEq(screen.labels["First subject"].maxLines, 2, "collapsed subject clamps to 2 lines")
+	assertEq(screen.labels[longPreview].maxLines, 2, "collapsed preview clamps to 2 lines")
+	assert(screen.text["12:00"], "collapsed row shows short timestamp")
+	assertEq(screen.text["2026-12-01 12:00"], nil, "collapsed row hides full timestamp")
+
+	screen.clicks.m1()
+	assertEq(screen.closes, 0, "inline expand keeps panel open")
+	assertEq(#env.ranAsync, 0, "inline expand spawns no external process")
+	assertEq(screen.labels["First subject"].maxLines, 0, "expanded subject explicitly clears maxLines to 0")
+	assertEq(screen.labels[longPreview].maxLines, 0, "expanded 256-char preview explicitly clears maxLines to 0")
+	assert(screen.text["2026-12-01 12:00"], "expanded row shows full timestamp")
+
+	screen.clicks.m1()
+	assertEq(screen.labels["First subject"].maxLines, 2, "second click collapses subject back to maxLines = 2")
+	assertEq(screen.labels[longPreview].maxLines, 2, "second click collapses preview back to maxLines = 2")
+
+	-- Clicking mark-read disables only that row's button and dims only that row while in flight.
+	assertEq(screen.nodes["mark-read-m1"].props.enabled, true, "m1 mark-read starts enabled")
+	assertEq(screen.nodes["mark-read-m2"].props.enabled, true, "m2 mark-read starts enabled")
+	screen.clicks["mark-read-m1"]()
+	assertEq(screen.nodes["mark-read-m1"].props.enabled, false, "in-flight m1 mark-read button disabled")
+	assertEq(screen.nodes.m1.props.opacity, 0.6, "in-flight m1 row dimmed")
+	assertEq(screen.nodes["mark-read-m2"].props.enabled, true, "other row m2 stays enabled")
+	assertEq(screen.nodes.m2.props.opacity, 1, "other row m2 stays full opacity")
+	screen.clicks.m1()
+	assertEq(screen.labels["First subject"].maxLines, 2, "clicking an in-flight marking row is ignored")
+
+	-- After transient failure, m1 re-enables explicitly (enabled = true, opacity = 1).
+	env.flushNextHttp()
+	assertEq(screen.nodes["mark-read-m1"].props.enabled, true, "m1 button explicitly re-enables after failure")
+	assertEq(screen.nodes.m1.props.opacity, 1, "m1 row explicitly restores opacity = 1")
+
+	-- Single https:// URL open_command: header, row click, and toast click all auto-wrap in xdg-open.
+	env.setConfigValue("open_command", "https://app.fastmail.com/mail/Inbox/")
+	screen.view.onOpen()
+	assertEq(screen.namedClicks["onOpenExternalClicked"], true, "header external button shown for plain https:// URL")
+	screen.view.onOpenExternalClicked()
+	assertEq(screen.closes, 1, "header external click closes panel")
+	assertEq(json.encode(env.ranAsync[1]), '["xdg-open","https://app.fastmail.com/mail/Inbox/"]')
+
+	screen.view.onOpen()
+	screen.clicks.m1()
+	assertEq(screen.closes, 2, "row click with open_command closes panel")
+	assertEq(json.encode(env.ranAsync[2]), '["xdg-open","https://app.fastmail.com/mail/Inbox/"]')
+	assertEq(screen.labels["First subject"].maxLines, 2, "row click with open_command does not expand inline")
+
+	clickNotification(svc, env.notifications[1])
+	assertEq(json.encode(env.ranAsync[3]), '["xdg-open","https://app.fastmail.com/mail/Inbox/"]')
+
+	-- open_command with {id}: header button hidden (no broken ?id= URL), row click substitutes id.
+	env.setConfigValue("open_command", "https://mail.example.com/view?id={id}")
+	screen.view.onOpen()
+	assertEq(screen.namedClicks["onOpenExternalClicked"], nil, "header button hidden when open_command requires {id}")
+	screen.clicks.m1()
+	assertEq(screen.closes, 3, "row click with {id} template closes panel")
+	assertEq(json.encode(env.ranAsync[4]), '["xdg-open","https://mail.example.com/view?id=m1"]')
 end)
 
 print("JMAP_MAIL_LUAU_TESTS_PASSED")
