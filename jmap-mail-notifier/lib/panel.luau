@@ -101,15 +101,16 @@ function M.createPanel(host, ui, panel, protocol)
 		if status == "invalid_config" then
 			return "Invalid configuration"
 		end
-		if status == "offline" and type(inbox.count) ~= "number" then
-			return "Offline"
+		if type(inbox.count) ~= "number" then
+			return if status == "offline"
+				then "Offline"
+				elseif status == "suspended" then "Suspended"
+				elseif status == "retrying" then "Retrying…"
+				else "Syncing…"
 		end
-		local base = if type(inbox.count) ~= "number"
-			then "Syncing…"
-			elseif inbox.count > 0 then tostring(inbox.count) .. " unread"
-			else "All caught up"
+		local base = tostring(inbox.count) .. " unread"
 		if status == "connected" then
-			return base
+			return inbox.count == 0 and "All caught up" or base
 		end
 		return base .. " · " .. tostring(status)
 	end
@@ -162,6 +163,7 @@ function M.createPanel(host, ui, panel, protocol)
 		local list = type(inbox.emails) == "table" and inbox.emails or {}
 		local count = type(inbox.count) == "number" and inbox.count or #list
 		local needsSetup = status == "unconfigured" or status == "invalid_config"
+		local paused = status == "offline" or status == "suspended"
 		local hasExternalOpener = protocol.hasOpenCommand(host)
 		local hasInboxOpener = protocol.canOpenInbox(host)
 
@@ -188,8 +190,8 @@ function M.createPanel(host, ui, panel, protocol)
 					glyphSize = 14,
 					variant = "ghost",
 					controlSize = "sm",
-					tooltip = status == "offline" and "Offline mode enabled" or "Sync now",
-					enabled = status ~= "offline",
+					tooltip = paused and "Sync paused" or "Sync now",
+					enabled = not paused,
 					onClick = "onSyncClicked",
 				})
 			)
@@ -229,17 +231,20 @@ function M.createPanel(host, ui, panel, protocol)
 			local emptyTitle = "No unread mail"
 			local emptySubtitle = "Inbox is caught up"
 			local showSettingsAction = false
-			if status == "retrying" and statusDetail ~= "" then
+			if paused then
+				emptyGlyph = "mail"
+				emptyTitle = if type(inbox.count) == "number" and inbox.count > 0
+					then tostring(inbox.count) .. " unread in Inbox"
+					elseif status == "offline" then "Offline"
+					else "Suspended"
+				emptySubtitle = status == "offline" and "Sync paused while offline mode is enabled" or "Sync paused"
+			elseif status == "retrying" and statusDetail ~= "" then
 				emptyGlyph = "alert-circle"
 				emptyGlyphColor = "error"
 				emptyTitle = "Connection failed"
 				emptySubtitle = statusDetail
 				showSettingsAction = true
-			elseif status == "offline" and type(inbox.count) ~= "number" then
-				emptyGlyph = "mail"
-				emptyTitle = "Offline"
-				emptySubtitle = "Sync paused while offline mode is enabled"
-			elseif type(inbox.count) ~= "number" then
+			elseif type(inbox.count) ~= "number" or status == "resuming" then
 				emptyGlyph = "refresh"
 				emptyTitle = "Syncing inbox…"
 				emptySubtitle = status == "retrying" and "Waiting to reconnect" or "Fetching unread messages"
@@ -477,6 +482,9 @@ function M.createPanel(host, ui, panel, protocol)
 	end
 
 	function view.onSyncClicked()
+		if status == "offline" or status == "suspended" then
+			return
+		end
 		lastSyncRequestAt = math.max(lastSyncRequestAt + 1, host.nowMs())
 		host.state.set("sync_requested_at", lastSyncRequestAt)
 	end

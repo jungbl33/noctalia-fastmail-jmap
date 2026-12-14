@@ -209,11 +209,6 @@ local function createStateStore(host, log, protocol)
 		end
 	end
 
-	function store.commitBootstrap(inboxId, emailState)
-		store.setInboxId(inboxId)
-		store.commitSyncState(emailState)
-	end
-
 	return store
 end
 
@@ -343,6 +338,7 @@ function M.createService(host, protocol)
 		inbox = { generation = initialGeneration + 1, emails = {} },
 		syncDeadlineMs = 0,
 		continueSync = nil,
+		pendingScan = nil,
 	}
 
 	local lastPublished = {}
@@ -376,7 +372,7 @@ function M.createService(host, protocol)
 		if runtime.offline then
 			return "offline"
 		end
-		if runtime.syncRetry.step > 0 or runtime.sseRetry.step > 0 then
+		if runtime.lastError ~= "" or runtime.sseRetry.step > 0 then
 			return "retrying"
 		end
 		if runtime.phase == "resuming" then
@@ -399,9 +395,13 @@ function M.createService(host, protocol)
 		end
 	end
 
+	local function canSync()
+		return runtime.phase ~= "suspended" and not runtime.offline and runtime.configStatus == nil
+	end
+
 	local function canWrite()
 		local session = runtime.session
-		return not runtime.offline and session ~= nil and not session.isReadOnly and session.readOnlyNotice == nil
+		return canSync() and session ~= nil and not session.isReadOnly and session.readOnlyNotice == nil
 	end
 
 	local function publishUiState()
@@ -498,12 +498,12 @@ function M.createService(host, protocol)
 
 	local function scheduleSyncRetry(reason)
 		local delaySec = advanceBackoff(runtime.syncRetry)
-		runtime.lastError = tostring(reason or "sync failed")
+		runtime.lastError = (reason ~= nil and reason ~= "") and tostring(reason) or "sync failed"
 		if runtime.phase == "resuming" then
 			runtime.phase = "active"
 		end
 		publishUiState()
-		log("retry scheduled in " .. tostring(delaySec) .. "s (" .. reason .. ")")
+		log("retry scheduled in " .. tostring(delaySec) .. "s (" .. runtime.lastError .. ")")
 	end
 
 	local function scheduleSseRetry(reason)
@@ -541,12 +541,14 @@ function M.createService(host, protocol)
 		sseStream.stop()
 		cancelSync()
 		clearMarkingIds()
+		runtime.writeError = ""
 	end
 
 	local function resetAccountView()
 		-- Leave count nil (unknown) until the new account syncs; 0 would claim "caught up".
 		runtime.inbox = { generation = runtime.inbox.generation + 1, emails = {} }
 		runtime.lastSyncAtMs = 0
+		runtime.pendingScan = nil
 		clearMarkingIds()
 		publishUiState()
 	end
@@ -555,14 +557,13 @@ function M.createService(host, protocol)
 		stopOperations()
 		runtime.session = nil
 		runtime.sseUnsupported = false
-		runtime.writeError = ""
 		resetRetry(runtime.sseRetry)
 		resetAccountView()
 	end
 
 	local function handleAuthRejected(reason)
 		invalidateAuth()
-		if runtime.phase ~= "suspended" and not runtime.offline and runtime.configStatus == nil then
+		if canSync() then
 			scheduleSyncRetry(reason)
 		end
 	end
@@ -589,7 +590,7 @@ function M.createService(host, protocol)
 			log("SSE push unsupported by server (" .. tostring(status) .. "); using polling")
 		end,
 		onClosed = function(reason)
-			if runtime.phase ~= "suspended" and not runtime.offline then
+			if canSync() then
 				scheduleSseRetry(reason)
 			end
 		end,
@@ -612,9 +613,7 @@ function M.createService(host, protocol)
 	local function openStreamIfReady()
 		local epoch = runtime.syncEpoch
 		if
-			runtime.phase ~= "suspended"
-			and not runtime.offline
-			and runtime.configStatus == nil
+			canSync()
 			and not runtime.sseUnsupported
 			and runtime.session
 			and runtime.session.eventSourceUrl ~= nil
@@ -624,34 +623,41 @@ function M.createService(host, protocol)
 			sseStream.open(runtime.session.eventSourceUrl, runtime.session.auth, runtime.session.accountId)
 		end
 		-- Stream startup can synchronously reject auth or suspend the service.
-		return runtime.syncEpoch == epoch and runtime.phase ~= "suspended" and not runtime.offline
+		return runtime.syncEpoch == epoch and canSync()
 	end
 
-	local function finishSyncSuccess()
-		local wantFollowUp = runtime.syncState == "running_with_pending"
-		runtime.syncState = "idle"
-		runtime.lastError = ""
+	local function finishCommittedSync(snapshotFresh)
+		runtime.lastError = snapshotFresh and "" or "unread snapshot incomplete"
 		runtime.writeError = ""
 		if runtime.phase == "resuming" then
 			runtime.phase = "active"
 		end
-		runtime.lastSyncAtMs = h.nowMs()
-		resetRetry(runtime.syncRetry)
-		publishUiState()
-
-		if not openStreamIfReady() or not wantFollowUp then
-			runtime.followUpCount = 0
-			return
+		if snapshotFresh then
+			runtime.lastSyncAtMs = h.nowMs()
+			resetRetry(runtime.syncRetry)
 		end
 
-		if runtime.followUpCount >= MAX_FOLLOW_UP_SYNCS then
-			runtime.followUpCount = 0
+		-- SSE callbacks can publish status and request another sync immediately.
+		-- Keep this sync running until any such push has joined the pending work.
+		if not openStreamIfReady() then
+			return
+		end
+		local wantFollowUp = runtime.syncState == "running_with_pending"
+		runtime.syncState = "idle"
+		if wantFollowUp and runtime.followUpCount < MAX_FOLLOW_UP_SYNCS then
+			runtime.followUpCount += 1
+			publishUiState()
+			requestSync()
+			return
+		end
+		runtime.followUpCount = 0
+		if not snapshotFresh then
+			scheduleSyncRetry(runtime.lastError)
+		elseif wantFollowUp then
 			scheduleSyncRetry("follow-up sync cap reached (" .. tostring(MAX_FOLLOW_UP_SYNCS) .. ")")
-			return
+		else
+			publishUiState()
 		end
-
-		runtime.followUpCount = runtime.followUpCount + 1
-		requestSync()
 	end
 
 	local function requestJson(req, onDone, mark)
@@ -776,13 +782,7 @@ function M.createService(host, protocol)
 	end
 
 	local function markEmailRead(emailId, source)
-		if
-			not protocol.isId(emailId)
-			or runtime.phase == "suspended"
-			or runtime.configStatus ~= nil
-			or not canWrite()
-			or runtime.markingIds[emailId] ~= nil
-		then
+		if not protocol.isId(emailId) or not canWrite() or runtime.markingIds[emailId] ~= nil then
 			return
 		end
 
@@ -828,8 +828,12 @@ function M.createService(host, protocol)
 
 	local function enqueueAndCommit(accountId, inboxId, emails, newState, snapshotFresh)
 		local pending = stateStore.filterUnnotified(emails, inboxId)
+		if runtime.pendingScan then
+			stateStore.suppressHistory(runtime.pendingScan.ids, emails)
+			runtime.pendingScan = nil
+		end
 		local queue = protocol.buildNotificationQueue(pending, cfg.maxNotificationsPerSync, displayAccount())
-		local hasExternalOpener = protocol.hasOpenCommand(h)
+		local hasExternalOpener = #queue > 0 and protocol.hasOpenCommand(h)
 		for _, item in ipairs(queue) do
 			local single = #item.ids == 1
 			local target = single and ("email:" .. item.ids[1]) or "inbox"
@@ -848,23 +852,13 @@ function M.createService(host, protocol)
 			stateStore.recordEnqueued(accountId, item.ids)
 		end
 		stateStore.commitSyncState(newState)
-		if not snapshotFresh then
-			runtime.writeError = ""
-			if not openStreamIfReady() then
-				return
-			end
-			finishSyncFailure("unread snapshot incomplete")
-			return
-		end
-		finishSyncSuccess()
+		finishCommittedSync(snapshotFresh)
 	end
 
 	-- Query unread IDs first, then fetch Email/get only for the top preview items.
 	local function runCatchUp(accountId, inboxId)
 		local batchSize = runtime.session.emailGetLimit
 		local candidates, refresh = {}, {}
-		local scanned = false
-		local initialIds = nil
 		local visitedStates = {}
 		local fetchChanges
 
@@ -898,35 +892,23 @@ function M.createService(host, protocol)
 			fetchBatch(1)
 		end
 
-		local function runFullScan(isRecovery)
-			scanned = true
-			candidates, refresh = {}, {}
+		local function runFullScan()
+			candidates, refresh, visitedStates = {}, {}, {}
 			local firstQuery, before
 			local ids, seen = {}, {}
 			local pageCount = 0
 
 			local function fetchNeededMetadata()
-				local neededIds = {}
-				for i, id in ipairs(ids) do
-					if i <= protocol.MAX_INBOX_ITEMS then
-						table.insert(neededIds, id)
-					end
-				end
+				local neededIds = table.move(ids, 1, math.min(#ids, protocol.MAX_INBOX_ITEMS), 1, {})
 				fetchMetadata(neededIds, function(fetchedList, lastGetState)
 					updateUnreadSnapshot({ ids = ids, total = firstQuery.total }, fetchedList, inboxId)
-					if isRecovery then
-						log("change history expired; resynced unread snapshot")
-					end
 					-- Historical and change-gap unread mail is silent so sliding windows
 					-- (>500 unread) and state pruning never emit false new-mail toasts.
 					-- Only proven creations since the pre-scan state may notify.
 					if #neededIds == 0 or lastGetState == before then
-						stateStore.suppressHistory(ids, {})
-						stateStore.commitBootstrap(inboxId, before)
-						finishSyncSuccess()
+						enqueueAndCommit(accountId, inboxId, {}, before, true)
 						return
 					end
-					initialIds = ids
 					fetchChanges(before, 0)
 				end)
 			end
@@ -942,6 +924,11 @@ function M.createService(host, protocol)
 						return
 					end
 					local query, parseErr, anchor = protocol.parseUnreadQueryResponse(responses, position, limit)
+					-- Email/get can succeed even if the following query fails. Reusing
+					-- that state on retry keeps arrivals during the scan distinguishable.
+					if anchor then
+						runtime.pendingScan = { before = anchor, ids = ids }
+					end
 					if parseErr then
 						finishSyncFailure(parseErr)
 						return
@@ -1014,10 +1001,6 @@ function M.createService(host, protocol)
 				for _, email in ipairs(list) do
 					candidates[email.id] = email
 				end
-				if initialIds then
-					stateStore.suppressHistory(initialIds, candidates)
-					stateStore.setInboxId(inboxId)
-				end
 				enqueueAndCommit(accountId, inboxId, candidates, newState, snapshotFresh)
 			end)
 		end
@@ -1040,10 +1023,12 @@ function M.createService(host, protocol)
 					return
 				end
 				if parsed.kind == "cannotCalculateChanges" then
-					if scanned then
+					if runtime.pendingScan then
+						runtime.pendingScan = nil
 						finishSyncFailure("pre-scan state expired during reconciliation")
 					else
-						runFullScan(true)
+						log("change history expired; resynced unread snapshot")
+						runFullScan()
 					end
 					return
 				end
@@ -1071,11 +1056,11 @@ function M.createService(host, protocol)
 			end)
 		end
 
-		local sinceState = stateStore.getEmailState()
+		local sinceState = if runtime.pendingScan then runtime.pendingScan.before else stateStore.getEmailState()
 		if sinceState then
 			fetchChanges(sinceState, 0)
 		else
-			runFullScan(false)
+			runFullScan()
 		end
 	end
 
@@ -1096,9 +1081,7 @@ function M.createService(host, protocol)
 				finishSyncFailure(mbErr)
 				return
 			end
-			if stateStore.getEmailState() then
-				stateStore.commitBootstrap(discovered, stateStore.getEmailState())
-			end
+			stateStore.setInboxId(discovered)
 			runCatchUp(accountId, discovered)
 		end)
 	end
@@ -1170,12 +1153,7 @@ function M.createService(host, protocol)
 
 	requestSync = function()
 		-- A retry from the saved cursor covers every intervening SSE change.
-		if
-			runtime.phase == "suspended"
-			or runtime.offline
-			or runtime.configStatus ~= nil
-			or h.nowMs() < runtime.syncRetry.nextAtMs
-		then
+		if not canSync() or h.nowMs() < runtime.syncRetry.nextAtMs then
 			return
 		end
 		if runtime.syncState ~= "idle" then
@@ -1215,7 +1193,7 @@ function M.createService(host, protocol)
 	end
 
 	function controller.update()
-		if runtime.phase == "suspended" or runtime.offline or runtime.configStatus ~= nil then
+		if not canSync() then
 			return
 		end
 		local now = h.nowMs()
@@ -1238,32 +1216,23 @@ function M.createService(host, protocol)
 			requestSync()
 		end
 		sseStream.checkTimeout(now)
+		-- A failing unread query can keep the sync retry timer armed indefinitely.
+		if runtime.sseRetry.nextAtMs > 0 and now >= runtime.sseRetry.nextAtMs then
+			runtime.sseRetry.nextAtMs = 0
+			if not openStreamIfReady() then
+				return
+			end
+		end
 		if runtime.syncRetry.nextAtMs > 0 then
 			if now >= runtime.syncRetry.nextAtMs then
-				runtime.syncRetry.nextAtMs = 0
 				requestSync()
 			end
-			return
-		end
-		if runtime.session ~= nil then
-			if now >= runtime.sseRetry.nextAtMs then
-				runtime.sseRetry.nextAtMs = 0
-				openStreamIfReady()
-			end
-			-- Re-check phase/auth/retry/idle because sseStream.open() may synchronously
-			-- reject auth (401/403) or suspend, and a slow sync must not queue poll-fallback.
-			if
-				runtime.phase ~= "suspended"
-				and not runtime.offline
-				and runtime.configStatus == nil
-				and runtime.session ~= nil
-				and runtime.syncRetry.nextAtMs == 0
-				and runtime.syncState == "idle"
-				and runtime.lastSyncAtMs > 0
-				and (now - runtime.lastSyncAtMs) >= cfg.pollFallbackMs
-			then
-				requestSync()
-			end
+		elseif
+			runtime.syncState == "idle"
+			and runtime.lastSyncAtMs > 0
+			and (now - runtime.lastSyncAtMs) >= cfg.pollFallbackMs
+		then
+			requestSync()
 		end
 	end
 
@@ -1277,6 +1246,7 @@ function M.createService(host, protocol)
 	function controller.onResume()
 		runtime.offline = isOfflineMode()
 		runtime.phase = runtime.offline and "active" or "resuming"
+		runtime.lastError = ""
 		stopOperations()
 		resetRetry(runtime.syncRetry)
 		resetRetry(runtime.sseRetry)
@@ -1285,25 +1255,36 @@ function M.createService(host, protocol)
 	end
 
 	function controller.onConfigChanged()
+		local wasOffline = runtime.offline
 		local prevSessionUrl = cfg.sessionUrl
 		local prevAuthMode = cfg.authMode
 		local prevUsername = cfg.username
 		local prevApiToken = cfg.apiToken
 		local prevTokenFile = cfg.tokenFile
 		readConfig()
-		runtime.lastError = ""
-		if
-			prevSessionUrl ~= cfg.sessionUrl
+		local authChanged = prevSessionUrl ~= cfg.sessionUrl
 			or prevAuthMode ~= cfg.authMode
 			or prevUsername ~= cfg.username
 			or prevApiToken ~= cfg.apiToken
 			or prevTokenFile ~= cfg.tokenFile
-			or runtime.configStatus ~= nil
-		then
+		if not authChanged and wasOffline == runtime.offline then
+			-- Display and opener edits must not clear a retry or queue another sync.
+			publishUiState()
+			return
+		end
+		runtime.lastError = ""
+		if authChanged then
+			if runtime.phase == "resuming" then
+				runtime.phase = "active"
+			end
 			invalidateAuth()
 		elseif runtime.offline then
+			if runtime.phase == "resuming" then
+				runtime.phase = "active"
+			end
 			stopOperations()
-			runtime.writeError = ""
+		elseif runtime.phase == "active" and runtime.session ~= nil and runtime.lastSyncAtMs > 0 then
+			runtime.phase = "resuming"
 		end
 		resetRetry(runtime.syncRetry)
 		resetRetry(runtime.sseRetry)
@@ -1332,7 +1313,7 @@ function M.createService(host, protocol)
 			end
 			if type(h.togglePanel) == "function" then
 				h.togglePanel(protocol.PANEL_ID)
-			elseif protocol.canOpenInbox(h) then
+			else
 				protocol.openInClient(h, nil)
 			end
 			return
@@ -1348,13 +1329,7 @@ function M.createService(host, protocol)
 		if actionId ~= nil and actionId ~= "" and actionId ~= "default" then
 			return
 		end
-		if protocol.hasOpenCommand(h) then
-			if not protocol.openInClient(h, id) then
-				log("external open command failed")
-			end
-			return
-		end
-		if type(h.togglePanel) == "function" then
+		if not protocol.openInClient(h, id) and type(h.togglePanel) == "function" then
 			h.togglePanel(protocol.PANEL_ID)
 		end
 	end

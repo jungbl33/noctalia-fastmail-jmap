@@ -520,9 +520,19 @@ runTest("open-command-parsing-and-quoting", function()
 		"URL template with {id} refuses nil emailId to avoid broken URL"
 	)
 	assertEq(
-		json.encode(protocol.parseOpenCommand("http://insecure.example/", nil)),
-		'["http://insecure.example/"]',
-		"non-HTTPS token is not auto-wrapped with xdg-open"
+		protocol.parseOpenCommand("http://insecure.example/", nil),
+		nil,
+		"non-HTTPS standalone URL is rejected instead of executed as a command"
+	)
+	assertEq(
+		protocol.parseOpenCommand("https://{id}.example.com/mail", "M123"),
+		nil,
+		"{id} cannot select URL hostname"
+	)
+	assertEq(
+		protocol.parseOpenCommand("https://webmail.example.com/mail/{bad}", "M123"),
+		nil,
+		"unknown placeholder braces in standalone URL rejected"
 	)
 	assertEq(
 		json.encode(protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", "M123")),
@@ -3364,9 +3374,9 @@ runTest("panel-keys-service-reload-generation-and-spa-url-date-bounds", function
 	)
 	assertEq(protocol.parseOpenCommand("https://mail.example.com/#/inbox/{id}", nil), nil)
 	assertEq(
-		json.encode(protocol.parseOpenCommand("https://#host", nil)),
-		'["https://#host"]',
-		"authority-less hash URL is not auto-wrapped in xdg-open"
+		protocol.parseOpenCommand("https://#host", nil),
+		nil,
+		"authority-less hash URL is rejected instead of executed as a command"
 	)
 	assertEq(
 		json.encode(protocol.parseOpenCommand("ghostty\t-e\taerc", nil)),
@@ -3732,11 +3742,282 @@ runTest("open-message-command-coexists-with-inbox-opener", function()
 		"row click works with open_message_command alone"
 	)
 
-	-- Invalid open_message_command fails closed without spawning anything.
-	env.setConfigValue("open_message_command", "{id} --bad")
-	assertEq(protocol.hasOpenCommand(env.host), false, "invalid open_message_command rejected")
-	assertEq(protocol.openInClient(env.host, "M42"), false, "invalid open_message_command does not execute")
+	-- Invalid or control-character open_message_command fails closed without falling back to open_command,
+	-- while keeping a valid open_command inbox header button active and routing toast clicks to the panel.
+	env.setConfigValue("open_command", "https://webmail.example.com/mail/folder/inbox")
+	for _, badMsgCmd in ipairs({ "{id} --bad", "https://webmail.example.com/mail/message/{id}\n", "\n" }) do
+		env.setConfigValue("open_message_command", badMsgCmd)
+		assertEq(protocol.canOpenInbox(env.host), true, "inbox header stays available despite invalid open_message_command")
+		assertEq(protocol.hasOpenCommand(env.host), false, "invalid open_message_command fails closed")
+		assertEq(protocol.openInClient(env.host, "M42"), false, "invalid open_message_command does not execute")
+	end
 	assertEq(#env.ranAsync, 5)
+	local panelsBefore = #env.toggledPanels
+	clickNotification(svc, env.notifications[1])
+	assertEq(#env.toggledPanels, panelsBefore + 1, "toast click falls back to panel when message opener is invalid")
+end)
+
+-- Mid-pagination cannotCalculateChanges resets visitedStates and pendingScan preserves anchor across transient retry
+runTest("recovery-resets-visited-states-and-retains-pending-scan-anchor", function()
+	-- Part 1: mid-pagination cannotCalculateChanges resets visitedStates so reused state tokens succeed.
+	local env1 = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
+	local changesCall = 0
+	env1.setJmapHandler(function(method, payload)
+		if method == "Email/changes" then
+			changesCall += 1
+			local since = payload.methodCalls[1][2].sinceState
+			if changesCall == 1 then
+				assertEq(since, "s0")
+				return jmapOk({
+					{ "Email/changes", { newState = "s1", hasMoreChanges = true, created = {} }, "c" },
+					{ "Email/get", { list = {} }, "g" },
+					{ "Email/query", { ids = {}, total = 0 }, "u" },
+					{ "Email/get", { list = {} }, "ug" },
+				})
+			elseif changesCall == 2 then
+				assertEq(since, "s1")
+				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
+			elseif changesCall == 3 then
+				assertEq(since, "s-reset")
+				return jmapOk({
+					{ "Email/changes", { newState = "s1", hasMoreChanges = true, created = {} }, "c" },
+					{ "Email/get", { list = {} }, "g" },
+					{ "Email/query", { ids = {}, total = 0 }, "u" },
+					{ "Email/get", { list = {} }, "ug" },
+				})
+			end
+			assertEq(since, "s1")
+			return emptyChangesOk("s2")
+		elseif method == "Email/query" then
+			return scanQueryPage({ ids = { "old-1" }, total = 1, position = 0, queryState = "q1" }, "s-reset")
+		elseif method == "Email/get" then
+			return scanGetResult(payload.methodCalls[1][2].ids, "s-during")
+		end
+		error("unexpected method: " .. tostring(method))
+	end)
+	createService(env1.host).init()
+	assertEq(env1.sharedState.status, "connected", "reused state token after full-scan reset must not trip loop guard")
+	assertEq(json.decode(env1.files["/mock-data/state.json"]).emailState, "s2")
+
+	-- Part 2: transient Email/get failure during recovery keeps pendingScan anchor so new arrivals notify on retry.
+	local env2 = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s-stale") })
+	local failGetOnce = true
+	env2.setJmapHandler(function(method, payload)
+		if method == "Email/changes" then
+			local since = payload.methodCalls[1][2].sinceState
+			if since == "s-stale" then
+				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
+			end
+			assertEq(since, "s-anchor", "retry reuses pre-scan anchor instead of re-scanning and suppressing arrival")
+			local arrived = makeEmail({ id = "m-during-retry", subject = "Arrived during retry" })
+			local oldMail = makeEmail({ id = "m-old", subject = "Old" })
+			return jmapOk({
+				{ "Email/changes", { newState = "s-done", hasMoreChanges = false, created = { "m-during-retry" } }, "c" },
+				{ "Email/get", { list = { arrived } }, "g" },
+				{ "Email/query", { ids = { "m-during-retry", "m-old" }, total = 2 }, "u" },
+				{ "Email/get", { list = { arrived, oldMail } }, "ug" },
+			})
+		elseif method == "Email/query" then
+			return scanQueryPage({ ids = { "m-old" }, total = 1, position = 0, queryState = "q1" }, "s-anchor")
+		elseif method == "Email/get" then
+			if failGetOnce then
+				failGetOnce = false
+				return { ok = false, status = 0, body = "" }
+			end
+			error("should not re-run Email/get after reusing pendingScan anchor")
+		end
+		error("unexpected method: " .. tostring(method))
+	end)
+	local svc2 = createService(env2.host)
+	svc2.init()
+	assertEq(env2.sharedState.status, "retrying")
+	assertEq(json.decode(env2.files["/mock-data/state.json"]).emailState, "s-stale", "cursor stays unadvanced on disk")
+	assertEq(#env2.notifications, 0)
+
+	env2.advanceMs(2000)
+	svc2.update()
+	assertEq(env2.sharedState.status, "connected")
+	assertEq(#env2.notifications, 1, "arrival during transient recovery failure still notifies")
+	assertEq(env2.notifications[1].body, "Arrived during retry")
+	local saved2 = json.decode(env2.files["/mock-data/state.json"])
+	assertEq(saved2.emailState, "s-done")
+	assert(table.find(saved2.notifiedIds, "m-old") ~= nil, "historical scan ID suppressed on commit")
+end)
+
+-- Contradictory unread window rejected; partial unread failure honors pending follow-up and independent SSE reconnect
+runTest("partial-unread-retry-honors-pending-followup-and-sse-reconnect", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") }, { deferHttp = true })
+	local email1 = makeEmail({ id = "m1", subject = "One" })
+	local email2 = makeEmail({ id = "m2", subject = "Two" })
+	local syncStep = 0
+	env.setJmapHandler(function(_, payload)
+		syncStep += 1
+		local since = payload.methodCalls[1][2].sinceState
+		if syncStep == 1 then
+			-- Contradictory unread query: total=1 with empty ids at position 0 must fail snapshot freshness.
+			assertEq(since, "s0")
+			return jmapOk({
+				{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = { "m1" } }, "c" },
+				{ "Email/get", { list = { email1 } }, "g" },
+				{ "Email/query", { ids = {}, total = 1 }, "u" },
+				{ "Email/get", { list = {} }, "ug" },
+			})
+		elseif syncStep == 2 or syncStep == 3 then
+			assertEq(since, syncStep == 2 and "s1" or "s2", "runs from latest committed state")
+			return jmapOk({
+				{
+					"Email/changes",
+					{
+						newState = "s2",
+						hasMoreChanges = false,
+						created = syncStep == 2 and { "m2" } or {},
+					},
+					"c",
+				},
+				{ "Email/get", { list = syncStep == 2 and { email2 } or {} }, "g" },
+				{ "Email/query", { ids = { "m2", "m1" }, total = 2 }, "u" },
+				{ "error", { type = "serverFail" }, "ug" },
+			})
+		end
+		return jmapOk({
+			{ "Email/changes", { newState = "s2", hasMoreChanges = false, created = {} }, "c" },
+			{ "Email/get", { list = {} }, "g" },
+			{ "Email/query", { ids = { "m2", "m1" }, total = 2 }, "u" },
+			{ "Email/get", { list = { email2, email1 } }, "ug" },
+		})
+	end)
+
+	local svc = createService(env.host)
+	svc.init()
+	env.flushNextHttp() -- session
+	-- Queue a pending sync while syncStep 1 is in flight (simulating concurrent SSE push).
+	svc.onIpc("sync")
+	env.flushNextHttp() -- syncStep 1 completes with contradictory u; pending follow-up queues syncStep 2 immediately
+	assertEq(#env.notifications, 1)
+	assertEq(env.sharedState.status, "retrying", "status shows retrying during follow-up after failed snapshot")
+	assertEq(env.pendingHttpCount(), 1, "pending follow-up sync was not dropped by snapshot failure")
+
+	env.flushNextHttp() -- syncStep 2 also fails ug -> arms syncRetry (2s)
+	assertEq(#env.notifications, 2)
+	assertEq(env.sharedState.status, "retrying")
+	env.advanceMs(2000)
+	svc.update()
+	env.flushNextHttp() -- syncStep 3 fails ug -> syncRetry backs off to 5s
+	local opensBeforeClose, _ = env.streamStats()
+	assertEq(opensBeforeClose, 1)
+
+	-- Close SSE while syncRetry still has 5s remaining; 2s later sseRetry MUST reopen SSE independently.
+	env.getStream().close({ ok = true, status = 503 })
+	env.advanceMs(2000)
+	svc.update()
+	local opensAfterReconnect, _ = env.streamStats()
+	assertEq(opensAfterReconnect, 2, "SSE reconnects on sseRetry even while syncRetry is armed for later")
+
+	-- Reopened SSE receives activity, clears sseRetry, and syncStep 4 catches up cleanly.
+	env.getStream().emitLine(": ping")
+	env.advanceMs(3000)
+	svc.update()
+	env.flushNextHttp() -- syncStep 4 succeeds cleanly
+	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.count, 2)
+	assertEq(#env.notifications, 2, "no duplicate notifications on recovery")
+end)
+
+-- Async offline races, suspend write cleanup, resuming transition, display-only config edits, and panel offline empty states
+runTest("offline-suspend-resuming-and-display-config-lifecycle", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") }, { deferHttp = true })
+	local emailOne = makeEmail({ id = "m1", subject = "One" })
+	local lateMail = makeEmail({ id = "m-late", subject = "Late" })
+	local mode = "init"
+	env.setJmapHandler(function(method)
+		if method == "Email/set" then
+			if mode == "write-500" then
+				return { ok = true, status = 500, body = "" }
+			end
+			return { ok = true, status = 403, body = "" }
+		end
+		if mode == "late-sync" then
+			return jmapOk({
+				{ "Email/changes", { newState = "s2", hasMoreChanges = false, created = { "m-late" } }, "c" },
+				{ "Email/get", { list = { lateMail } }, "g" },
+				{ "Email/query", { ids = { "m-late", "m1" }, total = 2 }, "u" },
+				{ "Email/get", { list = { lateMail, emailOne } }, "ug" },
+			})
+		end
+		return jmapOk({
+			{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = {} }, "c" },
+			{ "Email/get", { list = {} }, "g" },
+			{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
+			{ "Email/get", { list = { emailOne } }, "ug" },
+		})
+	end)
+
+	local svc = createService(env.host)
+	svc.init()
+	env.flushNextHttp() -- session
+	env.flushNextHttp() -- initial sync
+	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.can_write, true)
+
+	-- Transient write failure sets write_notice; onSuspend clears write_notice and disables can_write.
+	mode = "write-500"
+	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation, requestedAt = 1 })
+	env.flushNextHttp()
+	assert(env.sharedState.write_notice ~= "", "transient write error surfaced")
+	svc.onSuspend()
+	assertEq(env.sharedState.status, "suspended")
+	assertEq(env.sharedState.can_write, false, "writes disabled while suspended")
+	assertEq(env.sharedState.write_notice, "", "transient write error cleared on suspend")
+	svc.onResume()
+	assertEq(env.sharedState.status, "resuming")
+	env.flushNextHttp()
+	assertEq(env.sharedState.status, "connected")
+
+	-- Going offline while a sync and mark-read are in flight drops both late responses cleanly.
+	mode = "late-sync"
+	svc.onIpc("sync")
+	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation, requestedAt = 2 })
+	assertEq(env.pendingHttpCount(), 2)
+	env.setSettingValue("shell.offline_mode", true)
+	svc.onConfigChanged()
+	assertEq(env.sharedState.status, "offline")
+	env.flushNextHttp() -- late sync 200
+	env.flushNextHttp() -- late mark-read 403
+	assertEq(#env.notifications, 0, "late in-flight sync dropped after going offline")
+	assertEq(env.sharedState.write_notice, "", "late mark-read 403 did not latch read-only after going offline")
+
+	-- Display/opener-only config edit while online or offline does not queue sync or wipe state.
+	local callsBeforeDisplayEdit = env.httpCalls()
+	env.setConfigValue("account_label", "Work")
+	svc.onConfigChanged()
+	assertEq(env.sharedState.account, "Work")
+	assertEq(env.httpCalls(), callsBeforeDisplayEdit, "display-only edit queues zero HTTP calls")
+
+	-- Coming back online enters resuming (not premature connected) until catch-up finishes.
+	mode = "init"
+	env.setSettingValue("shell.offline_mode", false)
+	svc.onConfigChanged()
+	assertEq(env.sharedState.status, "resuming", "offline->online transitions through resuming before connected")
+	assertEq(env.pendingHttpCount(), 1)
+
+	-- Auth change during resuming resets phase so new account shows starting rather than resuming.
+	env.setConfigValue("session_url", "https://mail2.example.com/jmap/session")
+	svc.onConfigChanged()
+	assertEq(env.sharedState.status, "starting", "auth change during resuming resets status to starting")
+	env.flushNextHttp() -- drop old/new session cleanly
+	env.flushNextHttp() -- initial sync on new account
+
+	-- Panel paused empty state (0 unread offline) never claims "Inbox is caught up" and guards onSyncClicked.
+	env.host.state.set("inbox", { generation = 99, count = 0, emails = {} })
+	env.host.state.set("status", "offline")
+	local pausedScreen = mountPanel(env.host)
+	assertEq(pausedScreen.labels["0 unread · offline"] ~= nil, true, "subtitle shows cached 0 unread · offline")
+	assertEq(pausedScreen.labels["Offline"] ~= nil, true)
+	assertEq(pausedScreen.labels["Sync paused while offline mode is enabled"] ~= nil, true)
+	assertEq(pausedScreen.labels["Inbox is caught up"], nil, "never claims caught up while offline")
+	local syncBefore = env.sharedState.sync_requested_at
+	pausedScreen.view.onSyncClicked()
+	assertEq(env.sharedState.sync_requested_at, syncBefore, "panel onSyncClicked is a no-op while offline")
 end)
 
 print("JMAP_MAIL_LUAU_TESTS_PASSED")

@@ -57,15 +57,18 @@ Left-click the bar widget to toggle the unread panel; right-click to force an
 immediate sync.
 
 - **With `open_command` / `open_message_command` set**: clicking the panel header
-  button opens `open_command`; clicking a panel row or a single-email notification
-  opens `open_message_command` (falling back to `open_command` when empty) and
-  closes the panel.
-- **With both empty**: clicking a notification opens the panel, and clicking a row
-  toggles an inline expansion showing the full subject, untruncated server preview
-  (up to 256 characters), and full timestamp.
-- **Mark as read**: explicit single-message action only (never automatic on open
-  or dismiss). When credentials are read-only, the action hides automatically
-  without interrupting notifications or sync.
+  button (shown when `open_command` is valid and does not require `{id}`) opens
+  `open_command` and closes the panel; clicking a panel row opens
+  `open_message_command` (falling back to `open_command` when blank) and closes
+  the panel; clicking a single-email notification launches the same message opener
+  directly (or toggles the panel if no usable opener is configured).
+- **With no usable message opener**: clicking a notification opens the panel, and
+  clicking a row toggles an inline expansion showing the full subject, untruncated
+  server preview (up to 256 characters), and full timestamp.
+- **Mark as read**: explicit single-message action only (this plugin never marks
+  messages read on open or dismiss, though your external mail app may). When
+  credentials are read-only, the action hides automatically without interrupting
+  notifications or sync.
 
 ## `open_command` & `open_message_command` Presets
 
@@ -73,7 +76,7 @@ Copy any of these directly into `open_command` (and optionally `open_message_com
 
 | Client | `open_command` | `open_message_command` (optional) | Notes |
 | --- | --- | --- | --- |
-| Bulwark webmail (Stalwart) | `https://webmail.example.com/mail/folder/inbox` | `https://webmail.example.com/mail/message/{id}` | Single-account Bulwark logins; multi-account logins require `?account=<localId>`. Disable Bulwark's browser notifications if you want this plugin to own desktop alerts. |
+| Bulwark webmail (Stalwart) | `https://webmail.example.com/mail/folder/inbox` | `https://webmail.example.com/mail/message/{id}` | Single-account Bulwark logins; for multiple logins, append `?account=<localId>` (Bulwark's local account ID, not the JMAP `accountId`) to both URLs. Disable Bulwark's browser notifications if you want this plugin to own desktop alerts. |
 | Fastmail webmail | `https://app.fastmail.com/mail/Inbox/` | *(empty)* | Single `https://` URLs are automatically launched with `xdg-open`. |
 | Roundcube / SnappyMail | `https://mail.example.com/` | *(empty)* | Replace with your server's webmail URL. |
 | Thunderbird | `thunderbird` | *(empty)* | Opens or focuses Thunderbird. |
@@ -83,24 +86,37 @@ Copy any of these directly into `open_command` (and optionally `open_message_com
 
 Both `open_command` and `open_message_command` are split into arguments directly
 **without invoking a shell** — shell pipes, redirects, and variable expansion are
-not supported.
+not supported. Standalone `https://` URLs are passed to `xdg-open`; malformed
+URLs, non-HTTPS schemes, and `{id}` in the executable or URL hostname are
+rejected.
 
 ## Declarative NixOS / Home Manager Example
 
 To avoid duplicating account URLs and usernames across Bulwark, Noctalia's built-in
 CalDAV calendar service, and this plugin, derive non-secret identity fields from one
-shared Nix block while keeping separate least-privilege secret files per consumer:
+shared Nix block while keeping separate least-privilege secret files per consumer
+(supplying the secret at runtime outside the Nix store):
 
 ```nix
+{ config, ... }:
 let
   account = config.accounts.email.accounts.personal;
   webmail = "https://webmail.example.com";
 in
 {
+  accounts.email.accounts.personal = {
+    primary = true;
+    address = "alice@example.com";
+    realName = "Alice";
+    # Direct session endpoint (do not use /.well-known/jmap).
+    jmap.sessionUrl = "https://mail.example.com/jmap/session";
+  };
+
+  programs.noctalia.enable = true;
   programs.noctalia.settings.plugin_settings."jungbl33/jmap-mail-notifier" = {
-    session_url = account.jmap.sessionUrl; # e.g. "https://mail.example.com/jmap/session"
+    session_url = account.jmap.sessionUrl;
     auth_mode = "basic";
-    username = account.userName;
+    username = account.address;
     token_file = "/run/secrets/jmap-notifier-token";
     open_command = "${webmail}/mail/folder/inbox";
     open_message_command = "${webmail}/mail/message/{id}";

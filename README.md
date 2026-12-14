@@ -28,14 +28,14 @@ noctalia msg plugins enable jungbl33/jmap-mail-notifier
 
 ```sh
 git clone https://github.com/jungbl33/noctalia-jmap-mail-notifier
-noctalia msg plugins source add jmap-mail-notifier path ./noctalia-jmap-mail-notifier
+noctalia msg plugins source add jmap-mail-notifier path "$PWD/noctalia-jmap-mail-notifier"
 noctalia msg plugins enable jungbl33/jmap-mail-notifier
 ```
 
 ### Via Nix flake (`x86_64-linux`, `aarch64-linux`)
 
 - `packages.<system>.default` / `packages.<system>.plugin` — packaged plugin directory (`jmap-mail-notifier/`).
-- `checks.<system>.default` — manifest, catalog, translation, README, and Luau test suite checks.
+- `checks.<system>.default` — manifest, catalog, translation, README, Luau static analysis, and Luau test suite checks.
 - `checks.<system>.formatting` — `nixfmt --check` on `flake.nix`.
 
 ## Configuration

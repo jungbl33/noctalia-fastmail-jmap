@@ -141,7 +141,12 @@
                 cp -r ${plugin}/. "$tmpdir/"
                 cp ${./tests/mail-jmap-json.luau} "$tmpdir/test_json.luau"
                 cp ${./tests/mail-jmap-test.luau} "$tmpdir/test.luau"
-                (cd "$tmpdir" && luau ./test.luau) | grep -Fqx "JMAP_MAIL_LUAU_TESTS_PASSED"
+                cd "$tmpdir"
+                luau-analyze lib/*.luau test*.luau
+                # Noctalia injects these globals and calls the entry functions by name.
+                echo '{"globals":["noctalia","barWidget","panel","ui"],"lint":{"FunctionUnused":false}}' > .luaurc
+                luau-analyze service.luau widget.luau panel.luau
+                luau ./test.luau | grep -Fqx "JMAP_MAIL_LUAU_TESTS_PASSED"
 
                 touch "$out"
               '';

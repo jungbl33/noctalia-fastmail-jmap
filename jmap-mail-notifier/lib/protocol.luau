@@ -136,12 +136,26 @@ function P.parseOpenCommand(commandTemplate, emailId)
 		table.insert(argv, table.concat(buf))
 	end
 
-	if #argv == 0 or argv[1] == "" then
+	if P.trim(argv[1]) == "" then
 		return nil
 	end
 
-	local firstTokenHasId = string.find(argv[1], "{id}", 1, true) ~= nil
-	for index, token in ipairs(argv) do
+	local program = argv[1]
+	if string.match(program, "^%a[%w+%.%-]*:") then
+		-- Validate before substituting the ID so it cannot select the host.
+		-- A webmail URL may include a fragment for client-side routing.
+		local base = string.match(program, "^([^#]+)#[^%s%c\\]*$") or program
+		local withoutId = string.gsub(program, "{id}", "")
+		if #argv ~= 1 or not P.isHttpsUrl(base) or string.find(withoutId, "[{}]") then
+			return nil
+		end
+		argv = { "xdg-open", program }
+	elseif string.find(program, "{id}", 1, true) then
+		return nil
+	end
+
+	for index = 2, #argv do
+		local token = argv[index]
 		if string.find(token, "{id}", 1, true) ~= nil then
 			if emailId == nil then
 				return nil
@@ -150,24 +164,16 @@ function P.parseOpenCommand(commandTemplate, emailId)
 		end
 	end
 
-	if #argv == 1 then
-		-- Webmail SPAs may route via a URL fragment (#/...); credential-bearing
-		-- JMAP endpoints still reject fragments in P.isHttpsUrl().
-		local base = string.match(argv[1], "^([^#]+)#[^%s%c\\]*$") or argv[1]
-		if P.isHttpsUrl(base) then
-			return { "xdg-open", argv[1] }
-		end
-	end
-	if firstTokenHasId then
-		return nil
-	end
 	return argv
 end
 
 local function resolveOpenArgv(host, id)
+	if type(host.runAsync) ~= "function" then
+		return nil
+	end
 	if id ~= nil then
-		local messageCmd = P.trim(host.getConfig("open_message_command"))
-		if messageCmd ~= "" then
+		local messageCmd = host.getConfig("open_message_command")
+		if messageCmd ~= nil and (type(messageCmd) ~= "string" or string.find(messageCmd, "[^ \t]")) then
 			return P.parseOpenCommand(messageCmd, id)
 		end
 	end
@@ -183,14 +189,17 @@ function P.canOpenInbox(host)
 end
 
 function P.openInClient(host, id)
-	if type(host.runAsync) ~= "function" then
-		return false
-	end
 	local argv = resolveOpenArgv(host, id)
 	if argv == nil then
 		return false
 	end
-	return host.runAsync(argv) == true
+	if host.runAsync(argv) == true then
+		return true
+	end
+	if type(host.log) == "function" then
+		host.log(P.LOG_PREFIX .. "external open command refused")
+	end
+	return false
 end
 
 local function validIpv6(address)
@@ -781,6 +790,16 @@ local function coversIds(ids, result)
 	return next(missing) == nil
 end
 
+-- Both scans and incremental previews request a positive limit and a total.
+local function validUnreadWindow(query, position, limit)
+	local size = #query.ids
+	return type(query.total) == "number"
+		and query.total % 1 == 0
+		and position + size <= query.total
+		and (size > 0 or position == query.total)
+		and (limit == nil or size <= limit)
+end
+
 local function parseUnreadPair(responses)
 	local qName, query = findMethodResponse(responses, "u")
 	local gName, result = findMethodResponse(responses, "ug")
@@ -789,9 +808,8 @@ local function parseUnreadPair(responses)
 		or type(query) ~= "table"
 		or gName ~= "Email/get"
 		or not coversIds(query.ids, result)
-		or type(query.total) ~= "number"
-		or query.total % 1 ~= 0
-		or query.total < #query.ids
+		or (query.position ~= nil and query.position ~= 0)
+		or not validUnreadWindow(query, 0, P.MAX_INBOX_ITEMS)
 	then
 		return nil
 	end
@@ -799,23 +817,6 @@ local function parseUnreadPair(responses)
 end
 
 function P.parseUnreadQueryResponse(methodResponses, position, limit)
-	local qName, query = findMethodResponse(methodResponses, "q")
-	if
-		qName ~= "Email/query"
-		or type(query) ~= "table"
-		or type(position) ~= "number"
-		or not idSet(query.ids)
-		or (limit ~= nil and #query.ids > limit)
-		or type(query.total) ~= "number"
-		or query.total % 1 ~= 0
-		or query.total < #query.ids
-		or not P.nonEmptyString(query.queryState)
-		or query.position ~= position
-		or position + #query.ids > query.total
-		or (#query.ids == 0 and position < query.total)
-	then
-		return nil, "invalid unread query page"
-	end
 	local before = nil
 	if position == 0 then
 		local name, probe = findMethodResponse(methodResponses, "before")
@@ -823,6 +824,18 @@ function P.parseUnreadQueryResponse(methodResponses, position, limit)
 		if not before then
 			return nil, "missing pre-scan Email state"
 		end
+	end
+	local qName, query = findMethodResponse(methodResponses, "q")
+	if
+		qName ~= "Email/query"
+		or type(query) ~= "table"
+		or type(position) ~= "number"
+		or not idSet(query.ids)
+		or not P.nonEmptyString(query.queryState)
+		or query.position ~= position
+		or not validUnreadWindow(query, position, limit)
+	then
+		return nil, "invalid unread query page", before
 	end
 	return query, nil, before
 end
