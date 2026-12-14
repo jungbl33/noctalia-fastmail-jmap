@@ -174,10 +174,6 @@ local function createStateStore(host, log, protocol)
 		return state.emailState
 	end
 
-	function store.hasNotified(id)
-		return state.notifiedSet[id] == true
-	end
-
 	function store.filterUnnotified(emails, inboxId)
 		return protocol.filterNotifiableEmails(emails, inboxId, state.notifiedSet)
 	end
@@ -329,6 +325,7 @@ function M.createService(host, protocol)
 		session = nil,
 		configStatus = nil,
 		configDetail = "",
+		offline = false,
 		lastError = "",
 		sseUnsupported = false,
 		writeError = "",
@@ -376,6 +373,9 @@ function M.createService(host, protocol)
 		if runtime.configStatus ~= nil then
 			return runtime.configStatus
 		end
+		if runtime.offline then
+			return "offline"
+		end
 		if runtime.syncRetry.step > 0 or runtime.sseRetry.step > 0 then
 			return "retrying"
 		end
@@ -388,6 +388,10 @@ function M.createService(host, protocol)
 		return "starting"
 	end
 
+	local function isOfflineMode()
+		return type(h.getSetting) == "function" and h.getSetting("shell.offline_mode") == true
+	end
+
 	local function setPublished(key, val)
 		if val ~= nil and lastPublished[key] ~= val then
 			lastPublished[key] = val
@@ -397,7 +401,7 @@ function M.createService(host, protocol)
 
 	local function canWrite()
 		local session = runtime.session
-		return session ~= nil and not session.isReadOnly and session.readOnlyNotice == nil
+		return not runtime.offline and session ~= nil and not session.isReadOnly and session.readOnlyNotice == nil
 	end
 
 	local function publishUiState()
@@ -448,6 +452,8 @@ function M.createService(host, protocol)
 			1,
 			100
 		)
+		-- Read on every config check so Noctalia tracks shell.offline_mode changes.
+		runtime.offline = isOfflineMode()
 
 		if cfg.sessionUrl == "" then
 			runtime.configStatus = "unconfigured"
@@ -556,7 +562,7 @@ function M.createService(host, protocol)
 
 	local function handleAuthRejected(reason)
 		invalidateAuth()
-		if runtime.phase ~= "suspended" and runtime.configStatus == nil then
+		if runtime.phase ~= "suspended" and not runtime.offline and runtime.configStatus == nil then
 			scheduleSyncRetry(reason)
 		end
 	end
@@ -583,7 +589,9 @@ function M.createService(host, protocol)
 			log("SSE push unsupported by server (" .. tostring(status) .. "); using polling")
 		end,
 		onClosed = function(reason)
-			scheduleSseRetry(reason)
+			if runtime.phase ~= "suspended" and not runtime.offline then
+				scheduleSseRetry(reason)
+			end
 		end,
 	})
 
@@ -605,6 +613,7 @@ function M.createService(host, protocol)
 		local epoch = runtime.syncEpoch
 		if
 			runtime.phase ~= "suspended"
+			and not runtime.offline
 			and runtime.configStatus == nil
 			and not runtime.sseUnsupported
 			and runtime.session
@@ -615,7 +624,7 @@ function M.createService(host, protocol)
 			sseStream.open(runtime.session.eventSourceUrl, runtime.session.auth, runtime.session.accountId)
 		end
 		-- Stream startup can synchronously reject auth or suspend the service.
-		return runtime.syncEpoch == epoch and runtime.phase ~= "suspended"
+		return runtime.syncEpoch == epoch and runtime.phase ~= "suspended" and not runtime.offline
 	end
 
 	local function finishSyncSuccess()
@@ -817,7 +826,7 @@ function M.createService(host, protocol)
 		end, mark)
 	end
 
-	local function enqueueAndCommit(accountId, inboxId, emails, newState)
+	local function enqueueAndCommit(accountId, inboxId, emails, newState, snapshotFresh)
 		local pending = stateStore.filterUnnotified(emails, inboxId)
 		local queue = protocol.buildNotificationQueue(pending, cfg.maxNotificationsPerSync, displayAccount())
 		local hasExternalOpener = protocol.hasOpenCommand(h)
@@ -839,11 +848,18 @@ function M.createService(host, protocol)
 			stateStore.recordEnqueued(accountId, item.ids)
 		end
 		stateStore.commitSyncState(newState)
+		if not snapshotFresh then
+			runtime.writeError = ""
+			if not openStreamIfReady() then
+				return
+			end
+			finishSyncFailure("unread snapshot incomplete")
+			return
+		end
 		finishSyncSuccess()
 	end
 
-	-- Query unread IDs first, then fetch Email/get only for the subset actually
-	-- needed (top preview items on bootstrap; preview items + unnotified IDs on fallback).
+	-- Query unread IDs first, then fetch Email/get only for the top preview items.
 	local function runCatchUp(accountId, inboxId)
 		local batchSize = runtime.session.emailGetLimit
 		local candidates, refresh = {}, {}
@@ -882,7 +898,7 @@ function M.createService(host, protocol)
 			fetchBatch(1)
 		end
 
-		local function runFullScan(bootstrap)
+		local function runFullScan(isRecovery)
 			scanned = true
 			candidates, refresh = {}, {}
 			local firstQuery, before
@@ -892,27 +908,25 @@ function M.createService(host, protocol)
 			local function fetchNeededMetadata()
 				local neededIds = {}
 				for i, id in ipairs(ids) do
-					if i <= protocol.MAX_INBOX_ITEMS or (not bootstrap and not stateStore.hasNotified(id)) then
+					if i <= protocol.MAX_INBOX_ITEMS then
 						table.insert(neededIds, id)
 					end
 				end
 				fetchMetadata(neededIds, function(fetchedList, lastGetState)
 					updateUnreadSnapshot({ ids = ids, total = firstQuery.total }, fetchedList, inboxId)
-					if bootstrap then
-						-- Historical mail is silent. Only changes since the
-						-- pre-scan state may generate a first-run notification.
-						if #neededIds == 0 or lastGetState == before then
-							stateStore.suppressHistory(ids, {})
-							stateStore.commitBootstrap(inboxId, before)
-							finishSyncSuccess()
-							return
-						end
-						initialIds = ids
-					else
-						for _, email in ipairs(fetchedList) do
-							candidates[email.id] = email
-						end
+					if isRecovery then
+						log("change history expired; resynced unread snapshot")
 					end
+					-- Historical and change-gap unread mail is silent so sliding windows
+					-- (>500 unread) and state pruning never emit false new-mail toasts.
+					-- Only proven creations since the pre-scan state may notify.
+					if #neededIds == 0 or lastGetState == before then
+						stateStore.suppressHistory(ids, {})
+						stateStore.commitBootstrap(inboxId, before)
+						finishSyncSuccess()
+						return
+					end
+					initialIds = ids
 					fetchChanges(before, 0)
 				end)
 			end
@@ -991,7 +1005,7 @@ function M.createService(host, protocol)
 			end
 		end
 
-		local function finishCatchUp(newState)
+		local function finishCatchUp(newState, snapshotFresh)
 			local refreshIds = {}
 			for id in pairs(refresh) do
 				table.insert(refreshIds, id)
@@ -1004,7 +1018,7 @@ function M.createService(host, protocol)
 					stateStore.suppressHistory(initialIds, candidates)
 					stateStore.setInboxId(inboxId)
 				end
-				enqueueAndCommit(accountId, inboxId, candidates, newState)
+				enqueueAndCommit(accountId, inboxId, candidates, newState, snapshotFresh)
 			end)
 		end
 
@@ -1029,13 +1043,13 @@ function M.createService(host, protocol)
 					if scanned then
 						finishSyncFailure("pre-scan state expired during reconciliation")
 					else
-						runFullScan(false)
+						runFullScan(true)
 					end
 					return
 				end
 				reconcile(parsed)
 				if not parsed.hasMoreChanges then
-					finishCatchUp(parsed.newState)
+					finishCatchUp(parsed.newState, parsed.unread ~= nil)
 					return
 				end
 				if visitedStates[parsed.newState] then
@@ -1061,7 +1075,7 @@ function M.createService(host, protocol)
 		if sinceState then
 			fetchChanges(sinceState, 0)
 		else
-			runFullScan(true)
+			runFullScan(false)
 		end
 	end
 
@@ -1156,7 +1170,12 @@ function M.createService(host, protocol)
 
 	requestSync = function()
 		-- A retry from the saved cursor covers every intervening SSE change.
-		if runtime.phase == "suspended" or runtime.configStatus ~= nil or h.nowMs() < runtime.syncRetry.nextAtMs then
+		if
+			runtime.phase == "suspended"
+			or runtime.offline
+			or runtime.configStatus ~= nil
+			or h.nowMs() < runtime.syncRetry.nextAtMs
+		then
 			return
 		end
 		if runtime.syncState ~= "idle" then
@@ -1196,7 +1215,7 @@ function M.createService(host, protocol)
 	end
 
 	function controller.update()
-		if runtime.phase == "suspended" or runtime.configStatus ~= nil then
+		if runtime.phase == "suspended" or runtime.offline or runtime.configStatus ~= nil then
 			return
 		end
 		local now = h.nowMs()
@@ -1235,6 +1254,7 @@ function M.createService(host, protocol)
 			-- reject auth (401/403) or suspend, and a slow sync must not queue poll-fallback.
 			if
 				runtime.phase ~= "suspended"
+				and not runtime.offline
 				and runtime.configStatus == nil
 				and runtime.session ~= nil
 				and runtime.syncRetry.nextAtMs == 0
@@ -1255,7 +1275,8 @@ function M.createService(host, protocol)
 	end
 
 	function controller.onResume()
-		runtime.phase = "resuming"
+		runtime.offline = isOfflineMode()
+		runtime.phase = runtime.offline and "active" or "resuming"
 		stopOperations()
 		resetRetry(runtime.syncRetry)
 		resetRetry(runtime.sseRetry)
@@ -1280,6 +1301,9 @@ function M.createService(host, protocol)
 			or runtime.configStatus ~= nil
 		then
 			invalidateAuth()
+		elseif runtime.offline then
+			stopOperations()
+			runtime.writeError = ""
 		end
 		resetRetry(runtime.syncRetry)
 		resetRetry(runtime.sseRetry)

@@ -101,6 +101,9 @@ function M.createPanel(host, ui, panel, protocol)
 		if status == "invalid_config" then
 			return "Invalid configuration"
 		end
+		if status == "offline" and type(inbox.count) ~= "number" then
+			return "Offline"
+		end
 		local base = if type(inbox.count) ~= "number"
 			then "Syncing…"
 			elseif inbox.count > 0 then tostring(inbox.count) .. " unread"
@@ -185,7 +188,8 @@ function M.createPanel(host, ui, panel, protocol)
 					glyphSize = 14,
 					variant = "ghost",
 					controlSize = "sm",
-					tooltip = "Sync now",
+					tooltip = status == "offline" and "Offline mode enabled" or "Sync now",
+					enabled = status ~= "offline",
 					onClick = "onSyncClicked",
 				})
 			)
@@ -231,6 +235,10 @@ function M.createPanel(host, ui, panel, protocol)
 				emptyTitle = "Connection failed"
 				emptySubtitle = statusDetail
 				showSettingsAction = true
+			elseif status == "offline" and type(inbox.count) ~= "number" then
+				emptyGlyph = "mail"
+				emptyTitle = "Offline"
+				emptySubtitle = "Sync paused while offline mode is enabled"
 			elseif type(inbox.count) ~= "number" then
 				emptyGlyph = "refresh"
 				emptyTitle = "Syncing inbox…"

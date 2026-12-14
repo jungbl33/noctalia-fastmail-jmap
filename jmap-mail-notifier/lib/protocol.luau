@@ -164,19 +164,29 @@ function P.parseOpenCommand(commandTemplate, emailId)
 	return argv
 end
 
+local function resolveOpenArgv(host, id)
+	if id ~= nil then
+		local messageCmd = P.trim(host.getConfig("open_message_command"))
+		if messageCmd ~= "" then
+			return P.parseOpenCommand(messageCmd, id)
+		end
+	end
+	return P.parseOpenCommand(host.getConfig("open_command"), id)
+end
+
 function P.hasOpenCommand(host)
-	return P.parseOpenCommand(host.getConfig("open_command"), "0") ~= nil
+	return resolveOpenArgv(host, "0") ~= nil
 end
 
 function P.canOpenInbox(host)
-	return P.parseOpenCommand(host.getConfig("open_command"), nil) ~= nil
+	return resolveOpenArgv(host, nil) ~= nil
 end
 
 function P.openInClient(host, id)
 	if type(host.runAsync) ~= "function" then
 		return false
 	end
-	local argv = P.parseOpenCommand(host.getConfig("open_command"), id)
+	local argv = resolveOpenArgv(host, id)
 	if argv == nil then
 		return false
 	end

@@ -10,8 +10,10 @@ reading and replying to your preferred webmail or external mail app.
 
 Works with any RFC 8620/8621 JMAP server (such as Fastmail, Stalwart, Cyrus, or
 Apache James) with zero external dependencies — uses EventSource (SSE) push when
-available and automatically falls back to polling otherwise. IMAP-only providers
-(such as Gmail, Outlook, iCloud, or Proton Mail) are not supported.
+available, falls back to polling otherwise, and pauses automatically when
+Noctalia's `shell.offline_mode` is enabled. IMAP-only providers are not supported
+directly (self-hosted JMAP bridges such as `bulwarkmail/legacy-proxy` speak JMAP,
+though live bridge interop is not yet verified).
 
 ## Installing
 
@@ -39,8 +41,9 @@ noctalia msg plugins enable jungbl33/jmap-mail-notifier
 ## Configuration
 
 See [jmap-mail-notifier/README.md](jmap-mail-notifier/README.md) for settings,
-token permissions (read-only vs read/write for `Mark as read`), ready-to-copy
-`open_command` presets for webmail/GUI/TUI clients, and IPC commands.
+Stalwart + Bulwark onboarding, Home Manager single-source configuration, token
+permissions (read-only vs read/write for `Mark as read`), `open_command` /
+`open_message_command` presets, and IPC commands.
 
 ## Testing
 

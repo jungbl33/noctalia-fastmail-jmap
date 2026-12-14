@@ -85,6 +85,14 @@ label_key = "settings.open_command.label"
 description_key = "settings.open_command.description"
 default = ""
 
+[[setting]]
+key = "open_message_command"
+type = "string"
+advanced = true
+label_key = "settings.open_message_command.label"
+description_key = "settings.open_message_command.description"
+default = ""
+
 [[service]]
 id = "jmap-notify"
 entry = "service.luau"

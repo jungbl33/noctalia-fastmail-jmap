@@ -6,7 +6,7 @@
     },
     "auth_mode": {
       "label": "Authentication",
-      "description": "Bearer token for API/OAuth tokens (Fastmail, Stalwart OAuth), or HTTP Basic for username and app password (Stalwart, Cyrus, Apache James).",
+      "description": "Bearer token for API or OAuth tokens (Fastmail, Stalwart API keys), or HTTP Basic for username and app password (Stalwart, Cyrus, Apache James).",
       "options": {
         "bearer": "Bearer token",
         "basic": "HTTP Basic (username + password)"
@@ -18,7 +18,7 @@
     },
     "api_token": {
       "label": "API token / password",
-      "description": "Bearer API token (read-only Mail scope for notifications and badge; read/write Mail scope adds Mark as read) or HTTP Basic app password. Ignored when Token file is set."
+      "description": "Bearer API token (read-only mail access for notifications and badge; read/write access adds Mark as read) or HTTP Basic app password. Ignored when Token file is set."
     },
     "token_file": {
       "label": "Token file",
@@ -38,7 +38,11 @@
     },
     "open_command": {
       "label": "Mail app or webmail URL",
-      "description": "Webmail https:// URL (opened via xdg-open) or external mail app command executed directly without a shell (optional {id} placeholder). Leave empty to expand previews inline in the panel."
+      "description": "Webmail https:// URL (opened via xdg-open) or external mail app command executed directly without a shell (optional {id} placeholder). Used for the inbox button and as fallback when Message open command is empty."
+    },
+    "open_message_command": {
+      "label": "Message open command",
+      "description": "Optional https:// deep-link URL or command (supporting {id}) used when clicking a specific email row or single-email toast (for example, https://webmail.example.com/mail/message/{id}). Falls back to Mail app or webmail URL when empty."
     }
   }
 }
