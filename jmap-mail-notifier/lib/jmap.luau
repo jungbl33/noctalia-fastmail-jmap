@@ -196,8 +196,7 @@ local function validateConfig(cfg, protocol)
 end
 
 local function readConfig(host, protocol)
-	local function integer(key, default, low, high)
-		local value: unknown = host.getConfig(key)
+	local function clampInt(value: unknown, default, low, high)
 		return if type(value) == "number" then math.clamp(math.floor(value), low, high) else default
 	end
 
@@ -210,8 +209,8 @@ local function readConfig(host, protocol)
 		tokenFile = tokenFile,
 		apiToken = if tokenFile == "" then protocol.trim(host.getConfig("api_token")) else "",
 		accountLabel = protocol.trim(host.getConfig("account_label")),
-		pollFallbackMs = integer("poll_fallback_seconds", 300, 30, 3600) * 1000,
-		maxNotificationsPerSync = integer("max_notifications_per_sync", 25, 1, 100),
+		pollFallbackMs = clampInt(host.getConfig("poll_fallback_seconds"), 300, 30, 3600) * 1000,
+		maxNotificationsPerSync = clampInt(host.getConfig("max_notifications_per_sync"), 25, 1, 100),
 		-- Reading this setting subscribes the service to shell offline changes.
 		offline = host.getSetting("shell.offline_mode") == true,
 	}

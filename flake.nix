@@ -84,9 +84,19 @@
                 assert sep == "/" and ID_SEGMENT_RE.fullmatch(author) and ID_SEGMENT_RE.fullmatch(slug), plugin_id
                 assert (repo_root / slug / "plugin.toml").is_file(), f"expected repo subdir {slug}/plugin.toml"
                 assert manifest["license"] == "BlueOak-1.0.0", manifest["license"]
-                assert manifest.get("dependencies") == [], manifest.get("dependencies")
+                assert manifest.get("dependencies") == ["xdg-open"], manifest.get("dependencies")
                 assert len(manifest["description"]) <= 120, len(manifest["description"])
                 assert manifest.get("tags") and set(manifest["tags"]) <= ALLOWED_TAGS, manifest.get("tags")
+
+                # Community plugins require a plain LICENSE file inside non-MIT plugin directories and no symlinks.
+                plugin_source_dir = repo_root / slug
+                plugin_license = plugin_source_dir / "LICENSE"
+                assert plugin_license.is_file() and not plugin_license.is_symlink(), "missing plain plugin LICENSE file"
+                assert plugin_license.read_text(encoding="utf-8") == (repo_root / "LICENSE").read_text(encoding="utf-8"), (
+                    "plugin LICENSE must match repository LICENSE"
+                )
+                for path in plugin_source_dir.rglob("*"):
+                    assert not path.is_symlink(), f"symlinks are not allowed in plugin directory: {path}"
 
                 panels = {entry["id"]: entry for entry in manifest.get("panel", [])}
                 assert "inbox-panel" in panels and panels["inbox-panel"]["entry"] == "panel.luau", panels
@@ -133,7 +143,15 @@
 
                 # Verify plugin README documents required Noctalia store sections and IPC command.
                 readme = (plugin_root / "README.md").read_text(encoding="utf-8")
-                for needle in ("## Plugin", "## Usage", "## Settings", f"`{plugin_id}`", f"noctalia msg panel-toggle {plugin_id}:inbox-panel"):
+                for needle in (
+                    "## Plugin",
+                    "## Requirements",
+                    "## Usage",
+                    "## Settings",
+                    f"`{plugin_id}`",
+                    "`xdg-open`",
+                    f"noctalia msg panel-toggle {plugin_id}:inbox-panel",
+                ):
                     assert needle in readme, f"missing {needle!r} in plugin README.md"
                 PY
 

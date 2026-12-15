@@ -24,6 +24,14 @@ verified with this plugin.
 | Plugin API | `56` |
 | License | `BlueOak-1.0.0` |
 
+## Requirements
+
+- An RFC 8620/8621 JMAP mail server reachable over HTTPS (such as Fastmail,
+  Stalwart, Cyrus, or Apache James).
+- `xdg-open` on `PATH` if you set `open_command` or `open_message_command` to a
+  standalone `https://` webmail URL (the plugin spawns no external processes by
+  default, and custom desktop/terminal mail commands do not require `xdg-open`).
+
 ## Usage
 
 1. Enable `jungbl33/jmap-mail-notifier` in Noctalia Settings and open its plugin settings.

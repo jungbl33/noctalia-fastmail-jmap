@@ -7,7 +7,7 @@ license = "BlueOak-1.0.0"
 icon = "mail"
 description = "New-mail notifications, unread badge, and quick triage for JMAP servers. Opens your mail app or webmail to read."
 tags = ["bar", "panel", "service", "network", "productivity"]
-dependencies = []
+dependencies = ["xdg-open"]
 
 [[setting]]
 key = "session_url"
