@@ -3,47 +3,18 @@
 local M = {}
 
 function M.createPanel(host, ui, panel, protocol)
-	assert(type(host) == "table", "host adapter is required")
-	assert(type(ui) == "table", "ui module is required")
-	assert(type(panel) == "table", "panel adapter is required")
-	assert(type(protocol) == "table", "protocol module is required")
-
 	local inbox = {}
-	local status = "starting"
-	local statusDetail = ""
-	local account = ""
-	local canWrite = false
-	local markingIds = {}
-	local writeNotice = ""
-
-	local function syncFromHostState()
-		local rawInbox = host.state.get("inbox")
-		inbox = type(rawInbox) == "table" and rawInbox or {}
-		local rawStatus = host.state.get("status")
-		status = type(rawStatus) == "string" and rawStatus or "starting"
-		local rawDetail = host.state.get("status_detail")
-		statusDetail = type(rawDetail) == "string" and rawDetail or ""
-		local rawAccount = host.state.get("account")
-		account = type(rawAccount) == "string" and rawAccount or protocol.trim(host.getConfig("account_label"))
-		canWrite = host.state.get("can_write") == true
-		local rawMarking = host.state.get("marking_ids")
-		markingIds = type(rawMarking) == "table" and rawMarking or {}
-		local rawNotice = host.state.get("write_notice")
-		writeNotice = type(rawNotice) == "string" and rawNotice or ""
-	end
-
-	syncFromHostState()
-
 	local isOpen = false
-	local hoveredId = nil
-	local expandedId = nil
-	local lastSyncRequestAt = 0
-	local lastMarkReadRequestAt = 0
+	local hoveredId, expandedId
+	local render
 
-	local function formatShortTimestamp(iso)
+	local function formatTimestamp(iso, expanded)
 		local ts = protocol.parseIsoTimestamp(iso)
-		if ts == nil then
-			return type(iso) == "string" and string.sub(iso, 1, 10) or ""
+		if not ts then
+			return if expanded then iso else string.sub(iso, 1, 10)
+		end
+		if expanded then
+			return host.formatTime("%Y-%m-%d %H:%M", ts)
 		end
 		if host.formatTime("%Y-%m-%d", ts) == host.formatTime("%Y-%m-%d") then
 			return host.formatTime("%H:%M", ts)
@@ -51,50 +22,13 @@ function M.createPanel(host, ui, panel, protocol)
 		return host.formatTime("%b %d", ts)
 	end
 
-	local function formatFullTimestamp(iso)
-		local ts = protocol.parseIsoTimestamp(iso)
-		if ts == nil then
-			return type(iso) == "string" and iso or ""
-		end
-		return host.formatTime("%Y-%m-%d %H:%M", ts)
-	end
-
-	local function openExternal(emailId, generation)
-		if generation == inbox.generation and protocol.openInClient(host, emailId) then
+	local function openExternal(emailId)
+		if protocol.openInClient(host, emailId) then
 			panel.close()
 		end
 	end
 
-	local render
-
-	local function toggleExpanded(emailId, generation)
-		if generation ~= inbox.generation or not protocol.isId(emailId) then
-			return
-		end
-		expandedId = if expandedId == emailId then nil else emailId
-		render()
-	end
-
-	local function requestMarkRead(emailId, generation)
-		if generation ~= inbox.generation or not canWrite or markingIds[emailId] == true or not protocol.isId(emailId) then
-			return
-		end
-		lastMarkReadRequestAt = math.max(lastMarkReadRequestAt + 1, host.nowMs())
-		host.state.set("mark_read_request", {
-			id = emailId,
-			generation = generation,
-			requestedAt = lastMarkReadRequestAt,
-		})
-	end
-
-	local function headerTitle()
-		if type(account) == "string" and account ~= "" then
-			return account
-		end
-		return protocol.DEFAULT_TITLE
-	end
-
-	local function statusSubtitle()
+	local function statusSubtitle(status)
 		if status == "unconfigured" then
 			return "Setup required"
 		end
@@ -115,7 +49,37 @@ function M.createPanel(host, ui, panel, protocol)
 		return base .. " · " .. tostring(status)
 	end
 
-	local function renderNoticeView(header, glyph, glyphColor, title, subtitle, showSettingsAction)
+	local function renderNoticeView(header, status, detail)
+		local glyph, title, subtitle
+		local glyphColor = "on_surface_variant"
+		local showSettings = false
+		if status == "invalid_config" or status == "unconfigured" then
+			glyph = "settings"
+			glyphColor = if status == "invalid_config" then "error" else glyphColor
+			title = if status == "invalid_config" then "Invalid JMAP settings" else "Configure " .. protocol.DEFAULT_TITLE
+			subtitle = if detail ~= "" then detail else "Set JMAP session URL and credentials in settings"
+			showSettings = true
+		elseif status == "offline" or status == "suspended" then
+			glyph = "mail"
+			title = if inbox.count and inbox.count > 0
+				then tostring(inbox.count) .. " unread in Inbox"
+				elseif status == "offline" then "Offline"
+				else "Suspended"
+			subtitle = if status == "offline" then "Sync paused while offline mode is enabled" else "Sync paused"
+		elseif status == "retrying" and detail ~= "" then
+			glyph, glyphColor = "alert-circle", "error"
+			title, subtitle = "Connection failed", detail
+			showSettings = true
+		elseif inbox.count == nil or status == "resuming" then
+			glyph, title = "refresh", "Syncing inbox…"
+			subtitle = if status == "retrying" then "Waiting to reconnect" else "Fetching unread messages"
+		elseif inbox.count > 0 then
+			glyph = "mail"
+			title, subtitle = tostring(inbox.count) .. " unread in Inbox", "Sync to load unread messages"
+		else
+			glyph, title, subtitle = "mail-check", "No unread mail", "Inbox is caught up"
+		end
+
 		local bodyChildren = {
 			ui.glyph({ name = glyph, size = 28, color = glyphColor }),
 			ui.label({
@@ -136,7 +100,7 @@ function M.createPanel(host, ui, panel, protocol)
 				maxLines = 0,
 			}),
 		}
-		if showSettingsAction and type(host.openSettings) == "function" then
+		if showSettings then
 			table.insert(
 				bodyChildren,
 				ui.button({
@@ -158,26 +122,115 @@ function M.createPanel(host, ui, panel, protocol)
 		})
 	end
 
+	local function renderRow(email, hasExternalOpener)
+		local id, generation = email.id, inbox.generation
+		local isHovered = hoveredId == id
+		local isMarking = inbox.markingIds and inbox.markingIds[id]
+		local isExpanded = (not hasExternalOpener) and (expandedId == id)
+		local ts = formatTimestamp(email.receivedAt, isExpanded)
+		local topRowChildren = {
+			ui.label({
+				text = email.sender,
+				fontSize = 12,
+				fontWeight = "semibold",
+				color = "primary",
+				maxLines = 1,
+				flexGrow = 1,
+			}),
+			ui.label({
+				text = ts,
+				fontSize = 11,
+				color = "on_surface_variant",
+				maxLines = 1,
+			}),
+		}
+		if inbox.canWrite then
+			table.insert(
+				topRowChildren,
+				ui.button({
+					key = "mark-read-" .. id,
+					glyph = "mail-opened",
+					glyphSize = 12,
+					variant = "ghost",
+					controlSize = "sm",
+					tooltip = isMarking and "Marking as read…" or "Mark as read",
+					enabled = not isMarking,
+					onClick = function()
+						if generation == inbox.generation and inbox.canWrite and not (inbox.markingIds and inbox.markingIds[id]) then
+							host.state.set("mark_read_request", { id = id, generation = generation })
+						end
+					end,
+				})
+			)
+		end
+
+		local children = {
+			ui.row({ gap = 6, align = "center" }, topRowChildren),
+			ui.label({
+				text = email.subject,
+				fontSize = 13,
+				fontWeight = "bold",
+				color = "on_surface",
+				maxLines = isExpanded and 0 or 2,
+			}),
+		}
+
+		if email.preview ~= "" then
+			table.insert(
+				children,
+				ui.label({
+					text = email.preview,
+					fontSize = 12,
+					color = "on_surface_variant",
+					maxLines = isExpanded and 0 or 2,
+				})
+			)
+		end
+
+		return ui.column({
+			key = id,
+			gap = 3,
+			paddingH = 10,
+			paddingV = 8,
+			radius = 10,
+			fill = (isHovered or isExpanded) and "surface_container_high" or "surface_container",
+			opacity = isMarking and 0.6 or 1,
+			onHover = "onRowHover",
+			onClick = function()
+				if generation ~= inbox.generation or isMarking or (inbox.markingIds and inbox.markingIds[id]) then
+					return
+				end
+				if hasExternalOpener then
+					openExternal(id)
+				else
+					expandedId = if expandedId == id then nil else id
+					render()
+				end
+			end,
+		}, children)
+	end
+
 	local function renderListView()
 		local generation = inbox.generation
-		local list = type(inbox.emails) == "table" and inbox.emails or {}
-		local count = type(inbox.count) == "number" and inbox.count or #list
+		local list = inbox.emails or {}
+		local count = inbox.count or #list
+		local status = inbox.status or "starting"
+		local statusDetail = inbox.statusDetail or ""
+		local account = inbox.account or protocol.trim(host.getConfig("account_label"))
 		local needsSetup = status == "unconfigured" or status == "invalid_config"
 		local paused = status == "offline" or status == "suspended"
-		local hasExternalOpener = protocol.hasOpenCommand(host)
-		local hasInboxOpener = protocol.canOpenInbox(host)
 
 		local headerChildren = {
 			ui.glyph({ name = "mail", size = 18, color = "primary" }),
 			ui.column({ gap = 1, flexGrow = 1 }, {
 				ui.label({
-					text = headerTitle(),
+					text = account ~= "" and account or protocol.DEFAULT_TITLE,
 					fontSize = 15,
 					fontWeight = "bold",
 					color = "on_surface",
 					maxLines = 1,
 				}),
-				ui.label({ text = statusSubtitle(), fontSize = 12, color = "on_surface_variant", maxLines = 1 }),
+				ui.label({ text = statusSubtitle(status), fontSize = 12, color = "on_surface_variant", maxLines = 1 }),
 			}),
 		}
 
@@ -197,7 +250,7 @@ function M.createPanel(host, ui, panel, protocol)
 			)
 		end
 
-		if hasInboxOpener then
+		if protocol.canOpenInbox(host) then
 			table.insert(
 				headerChildren,
 				ui.button({
@@ -214,135 +267,14 @@ function M.createPanel(host, ui, panel, protocol)
 
 		local header = ui.row({ gap = 8, align = "center" }, headerChildren)
 
-		if needsSetup then
-			return renderNoticeView(
-				header,
-				"settings",
-				status == "invalid_config" and "error" or "on_surface_variant",
-				status == "invalid_config" and "Invalid JMAP settings" or ("Configure " .. protocol.DEFAULT_TITLE),
-				statusDetail ~= "" and statusDetail or "Set JMAP session URL and credentials in settings",
-				true
-			)
-		end
-
-		if #list == 0 then
-			local emptyGlyph = "mail-check"
-			local emptyGlyphColor = "on_surface_variant"
-			local emptyTitle = "No unread mail"
-			local emptySubtitle = "Inbox is caught up"
-			local showSettingsAction = false
-			if paused then
-				emptyGlyph = "mail"
-				emptyTitle = if type(inbox.count) == "number" and inbox.count > 0
-					then tostring(inbox.count) .. " unread in Inbox"
-					elseif status == "offline" then "Offline"
-					else "Suspended"
-				emptySubtitle = status == "offline" and "Sync paused while offline mode is enabled" or "Sync paused"
-			elseif status == "retrying" and statusDetail ~= "" then
-				emptyGlyph = "alert-circle"
-				emptyGlyphColor = "error"
-				emptyTitle = "Connection failed"
-				emptySubtitle = statusDetail
-				showSettingsAction = true
-			elseif type(inbox.count) ~= "number" or status == "resuming" then
-				emptyGlyph = "refresh"
-				emptyTitle = "Syncing inbox…"
-				emptySubtitle = status == "retrying" and "Waiting to reconnect" or "Fetching unread messages"
-			elseif inbox.count > 0 then
-				emptyGlyph = "mail"
-				emptyTitle = tostring(inbox.count) .. " unread in Inbox"
-				emptySubtitle = "Sync to load unread messages"
-			end
-			return renderNoticeView(header, emptyGlyph, emptyGlyphColor, emptyTitle, emptySubtitle, showSettingsAction)
+		if needsSetup or #list == 0 then
+			return renderNoticeView(header, status, statusDetail)
 		end
 
 		local rows = {}
-		for _, item in ipairs(list) do
-			local email = item
-			local isHovered = hoveredId == email.id
-			local isMarking = markingIds[email.id] == true
-			local isExpanded = (not hasExternalOpener) and (expandedId == email.id)
-			local ts = isExpanded and formatFullTimestamp(email.receivedAt) or formatShortTimestamp(email.receivedAt)
-			local topRowChildren = {
-				ui.label({
-					text = tostring(email.sender or protocol.DEFAULT_SENDER),
-					fontSize = 12,
-					fontWeight = "semibold",
-					color = "primary",
-					maxLines = 1,
-					flexGrow = 1,
-				}),
-				ui.label({
-					text = ts,
-					fontSize = 11,
-					color = "on_surface_variant",
-					maxLines = 1,
-				}),
-			}
-			if canWrite then
-				table.insert(
-					topRowChildren,
-					ui.button({
-						key = "mark-read-" .. tostring(email.id),
-						glyph = "mail-opened",
-						glyphSize = 12,
-						variant = "ghost",
-						controlSize = "sm",
-						tooltip = isMarking and "Marking as read…" or "Mark as read",
-						enabled = not isMarking,
-						onClick = function()
-							requestMarkRead(email.id, generation)
-						end,
-					})
-				)
-			end
-
-			local children = {
-				ui.row({ gap = 6, align = "center" }, topRowChildren),
-				ui.label({
-					text = tostring(email.subject or "(No subject)"),
-					fontSize = 13,
-					fontWeight = "bold",
-					color = "on_surface",
-					maxLines = isExpanded and 0 or 2,
-				}),
-			}
-
-			if type(email.preview) == "string" and email.preview ~= "" then
-				table.insert(
-					children,
-					ui.label({
-						text = email.preview,
-						fontSize = 12,
-						color = "on_surface_variant",
-						maxLines = isExpanded and 0 or 2,
-					})
-				)
-			end
-
-			table.insert(
-				rows,
-				ui.column({
-					key = email.id,
-					gap = 3,
-					paddingH = 10,
-					paddingV = 8,
-					radius = 10,
-					fill = (isHovered or isExpanded) and "surface_container_high" or "surface_container",
-					opacity = isMarking and 0.6 or 1,
-					onHover = "onRowHover",
-					onClick = function()
-						if isMarking or markingIds[email.id] == true then
-							return
-						end
-						if hasExternalOpener then
-							openExternal(email.id, generation)
-						else
-							toggleExpanded(email.id, generation)
-						end
-					end,
-				}, children)
-			)
+		local hasExternalOpener = protocol.hasOpenCommand(host)
+		for _, email in ipairs(list) do
+			table.insert(rows, renderRow(email, hasExternalOpener))
 		end
 
 		local sections = {
@@ -352,26 +284,16 @@ function M.createPanel(host, ui, panel, protocol)
 
 		-- Key conditional sibling labels so Noctalia's retained-node reconciler
 		-- never reuses the centered footer node for a left-aligned banner.
-		if status == "retrying" and statusDetail ~= "" then
+		local syncError = status == "retrying" and statusDetail ~= ""
+		local banner = syncError and statusDetail or inbox.writeNotice
+		if banner and banner ~= "" then
 			table.insert(
 				sections,
 				ui.label({
 					key = "status-banner",
-					text = statusDetail,
+					text = banner,
 					fontSize = 11,
-					color = "error",
-					textAlign = "start",
-					maxLines = 2,
-				})
-			)
-		elseif writeNotice ~= "" then
-			table.insert(
-				sections,
-				ui.label({
-					key = "status-banner",
-					text = writeNotice,
-					fontSize = 11,
-					color = "on_surface_variant",
+					color = syncError and "error" or "on_surface_variant",
 					textAlign = "start",
 					maxLines = 2,
 				})
@@ -409,62 +331,24 @@ function M.createPanel(host, ui, panel, protocol)
 	end
 
 	host.state.watch("inbox", function(value)
-		if type(value) ~= "table" then
+		if not isOpen or type(value) ~= "table" then
 			return
 		end
 		if inbox.generation ~= value.generation then
-			hoveredId = nil
-			expandedId = nil
-		elseif hoveredId ~= nil or expandedId ~= nil then
-			local hasHovered, hasExpanded = false, false
-			for _, item in ipairs(type(value.emails) == "table" and value.emails or {}) do
-				if item.id == hoveredId then
-					hasHovered = true
+			hoveredId, expandedId = nil, nil
+		elseif hoveredId or expandedId then
+			local hovered, expanded
+			for _, email in ipairs(value.emails or {}) do
+				if email.id == hoveredId then
+					hovered = email.id
 				end
-				if item.id == expandedId then
-					hasExpanded = true
+				if email.id == expandedId then
+					expanded = email.id
 				end
 			end
-			if not hasHovered then
-				hoveredId = nil
-			end
-			if not hasExpanded then
-				expandedId = nil
-			end
+			hoveredId, expandedId = hovered, expanded
 		end
 		inbox = value
-		render()
-	end)
-
-	host.state.watch("status", function(value)
-		status = type(value) == "string" and value or "unknown"
-		render()
-	end)
-
-	host.state.watch("status_detail", function(value)
-		statusDetail = type(value) == "string" and value or ""
-		render()
-	end)
-
-	host.state.watch("account", function(value)
-		if type(value) == "string" then
-			account = value
-			render()
-		end
-	end)
-
-	host.state.watch("can_write", function(value)
-		canWrite = value == true
-		render()
-	end)
-
-	host.state.watch("marking_ids", function(value)
-		markingIds = type(value) == "table" and value or {}
-		render()
-	end)
-
-	host.state.watch("write_notice", function(value)
-		writeNotice = type(value) == "string" and value or ""
 		render()
 	end)
 
@@ -476,42 +360,37 @@ function M.createPanel(host, ui, panel, protocol)
 		elseif hoveredId == key then
 			hoveredId = nil
 		end
-		if isOpen then
-			render()
-		end
+		render()
 	end
 
 	function view.onSyncClicked()
-		if status == "offline" or status == "suspended" then
+		if inbox.status == "offline" or inbox.status == "suspended" then
 			return
 		end
-		lastSyncRequestAt = math.max(lastSyncRequestAt + 1, host.nowMs())
-		host.state.set("sync_requested_at", lastSyncRequestAt)
+		host.state.set("sync_requested_at", host.nowMs())
 	end
 
 	function view.onOpenExternalClicked()
-		openExternal(nil, inbox.generation)
+		openExternal(nil)
 	end
 
 	function view.onOpenSettingsClicked()
-		if type(host.openSettings) == "function" then
-			host.openSettings()
-			panel.close()
-		end
+		host.openSettings()
+		panel.close()
 	end
 
 	function view.onOpen(_context)
 		isOpen = true
-		syncFromHostState()
-		hoveredId = nil
-		expandedId = nil
+		local raw = host.state.get("inbox")
+		inbox = type(raw) == "table" and raw or { emails = {} }
+		hoveredId, expandedId = nil, nil
 		render()
 	end
 
 	function view.onClose()
 		isOpen = false
-		hoveredId = nil
-		expandedId = nil
+		inbox = {}
+		hoveredId, expandedId = nil, nil
 	end
 
 	return view

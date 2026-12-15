@@ -2,34 +2,19 @@
 
 local protocol = require("./lib/protocol.luau")
 local jmap = require("./lib/jmap.luau")
-local service = jmap.createService(noctalia, protocol)
+local monotonicMs = if os and os.clock
+	then function()
+		return math.floor(os.clock() * 1000)
+	end
+	else nil
+local service = jmap.createService(noctalia, protocol, monotonicMs)
+
+update = service.update
+onSuspend = service.onSuspend
+onResume = service.onResume
+onConfigChanged = service.onConfigChanged
+onIpc = service.onIpc
+onNotificationAction = service.onNotificationAction
+onExit = service.onExit
 
 service.init()
-
-function update()
-	service.update()
-end
-
-function onSuspend()
-	service.onSuspend()
-end
-
-function onResume()
-	service.onResume()
-end
-
-function onConfigChanged()
-	service.onConfigChanged()
-end
-
-function onIpc(event, _payload)
-	service.onIpc(event)
-end
-
-function onNotificationAction(actionId, context)
-	service.onNotificationAction(actionId, context)
-end
-
-function onExit(_signal, _reason)
-	service.onExit()
-end

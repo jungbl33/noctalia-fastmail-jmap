@@ -2,19 +2,16 @@
 
 local P = {}
 
-P.JMAP_CORE = "urn:ietf:params:jmap:core"
-P.JMAP_MAIL = "urn:ietf:params:jmap:mail"
-P.PLUGIN_ID = "jungbl33/jmap-mail-notifier"
-P.PANEL_ID = P.PLUGIN_ID .. ":inbox-panel"
+P.PANEL_ID = "jungbl33/jmap-mail-notifier:inbox-panel"
 P.LOG_PREFIX = "[jmap-mail-notifier] "
 P.DEFAULT_TITLE = "JMAP Mail Notifier"
-P.DEFAULT_SENDER = "Unknown sender"
-P.DEFAULT_POLL_FALLBACK_SECONDS = 300
-P.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC = 25
 P.MAX_INBOX_ITEMS = 25
-P.MAX_SSE_EVENT_BYTES = 65536
+
+local JMAP_CORE = "urn:ietf:params:jmap:core"
+local JMAP_MAIL = "urn:ietf:params:jmap:mail"
+local MAX_SSE_EVENT_BYTES = 65536
 local MAX_EMAIL_GET_IDS = 100
-P.EMAIL_PROPERTIES = { "id", "subject", "from", "preview", "receivedAt", "mailboxIds", "keywords" }
+local EMAIL_PROPERTIES = { "id", "subject", "from", "preview", "receivedAt", "mailboxIds", "keywords" }
 
 function P.trim(s)
 	if type(s) ~= "string" then
@@ -31,7 +28,7 @@ function P.trim(s)
 	return string.sub(s, first, last)
 end
 
-function P.collapseWhitespace(s)
+local function collapseWhitespace(s)
 	if type(s) ~= "string" then
 		return ""
 	end
@@ -58,95 +55,66 @@ function P.parseSecretLine(raw)
 	return P.nonEmptyString(P.trim(string.match(raw, "^%s*([^\r\n]*)")))
 end
 
--- Quote-aware argv splitting without invoking a shell. Supports single quotes,
--- double quotes (with \" and \\ escapes), and optional {id} substitution.
-function P.parseOpenCommand(commandTemplate, emailId)
-	if type(commandTemplate) ~= "string" or string.find(commandTemplate, "[\0-\8\10-\31\127]") then
+-- Split first so the message ID can only become data in an existing argument.
+local function splitCommand(command)
+	local argv, token, quote = {}, nil, nil
+	local i = 1
+	while i <= #command do
+		local c = string.sub(command, i, i)
+		if not quote and (c == " " or c == "\t") then
+			if token then
+				table.insert(argv, table.concat(token))
+				token = nil
+			end
+		elseif c == quote then
+			quote = nil
+		elseif not quote and (c == "'" or c == '"') then
+			quote = c
+			token = token or {} -- Empty quoted arguments count.
+		else
+			if quote == '"' and c == "\\" then
+				local nextChar = string.sub(command, i + 1, i + 1)
+				if nextChar == '"' or nextChar == "\\" then
+					c = nextChar
+					i += 1
+				end
+			end
+			token = token or {}
+			table.insert(token, c)
+		end
+		i += 1
+	end
+	if quote then
+		return nil
+	end
+	if token then
+		table.insert(argv, table.concat(token))
+	end
+	return argv
+end
+
+local function validWebmailUrl(url)
+	-- A fragment may route within webmail. Validate the authority before
+	-- substitution so an email ID can never choose a host or port.
+	local base = string.match(url, "^([^#]+)#[^%s%c\\]*$") or url
+	local withoutId = string.gsub(url, "{id}", "")
+	return P.isHttpsUrl(base) and not string.find(withoutId, "[{}]")
+end
+
+function P.parseOpenCommand(command, emailId)
+	if type(command) ~= "string" or string.find(command, "[\0-\8\10-\31\127]") then
 		return nil
 	end
 	if emailId ~= nil and not P.isId(emailId) then
 		return nil
 	end
-
-	local argv = {}
-	local i = 1
-	local len = #commandTemplate
-	while i <= len do
-		while i <= len do
-			local c = string.sub(commandTemplate, i, i)
-			if c == " " or c == "\t" then
-				i += 1
-			else
-				break
-			end
-		end
-		if i > len then
-			break
-		end
-
-		local buf = {}
-		while i <= len do
-			local c = string.sub(commandTemplate, i, i)
-			if c == " " or c == "\t" then
-				break
-			elseif c == "'" then
-				i += 1
-				local closed = false
-				while i <= len do
-					local q = string.sub(commandTemplate, i, i)
-					i += 1
-					if q == "'" then
-						closed = true
-						break
-					end
-					table.insert(buf, q)
-				end
-				if not closed then
-					return nil
-				end
-			elseif c == '"' then
-				i += 1
-				local closed = false
-				while i <= len do
-					local q = string.sub(commandTemplate, i, i)
-					i += 1
-					if q == '"' then
-						closed = true
-						break
-					elseif q == "\\" and i <= len then
-						local nextCh = string.sub(commandTemplate, i, i)
-						if nextCh == '"' or nextCh == "\\" then
-							table.insert(buf, nextCh)
-							i += 1
-						else
-							table.insert(buf, q)
-						end
-					else
-						table.insert(buf, q)
-					end
-				end
-				if not closed then
-					return nil
-				end
-			else
-				table.insert(buf, c)
-				i += 1
-			end
-		end
-		table.insert(argv, table.concat(buf))
-	end
-
-	if P.trim(argv[1]) == "" then
+	local argv = splitCommand(command)
+	if not argv or P.trim(argv[1]) == "" then
 		return nil
 	end
-
 	local program = argv[1]
 	if string.match(program, "^%a[%w+%.%-]*:") then
-		-- Validate before substituting the ID so it cannot select the host.
-		-- A webmail URL may include a fragment for client-side routing.
-		local base = string.match(program, "^([^#]+)#[^%s%c\\]*$") or program
-		local withoutId = string.gsub(program, "{id}", "")
-		if #argv ~= 1 or not P.isHttpsUrl(base) or string.find(withoutId, "[{}]") then
+		if #argv ~= 1 or not string.match(program, "^https://") then
 			return nil
 		end
 		argv = { "xdg-open", program }
@@ -155,22 +123,22 @@ function P.parseOpenCommand(commandTemplate, emailId)
 	end
 
 	for index = 2, #argv do
-		local token = argv[index]
-		if string.find(token, "{id}", 1, true) ~= nil then
-			if emailId == nil then
+		local arg = argv[index]
+		local value = string.match(arg, "^%-%-?[%w_%-]+=(.*)$") or arg
+		if string.find(value, "://", 1, true) and not validWebmailUrl(value) then
+			return nil
+		end
+		if string.find(arg, "{id}", 1, true) then
+			if not emailId then
 				return nil
 			end
-			argv[index] = string.gsub(token, "{id}", emailId)
+			argv[index] = string.gsub(arg, "{id}", emailId)
 		end
 	end
-
 	return argv
 end
 
 local function resolveOpenArgv(host, id)
-	if type(host.runAsync) ~= "function" then
-		return nil
-	end
 	if id ~= nil then
 		local messageCmd = host.getConfig("open_message_command")
 		if messageCmd ~= nil and (type(messageCmd) ~= "string" or string.find(messageCmd, "[^ \t]")) then
@@ -196,9 +164,7 @@ function P.openInClient(host, id)
 	if host.runAsync(argv) == true then
 		return true
 	end
-	if type(host.log) == "function" then
-		host.log(P.LOG_PREFIX .. "external open command refused")
-	end
+	host.log(P.LOG_PREFIX .. "external open command refused")
 	return false
 end
 
@@ -266,59 +232,28 @@ function P.parseIsoTimestamp(iso)
 	if y == nil then
 		return nil
 	end
-	local suffix = string.gsub(rest or "", "^%.%d+", "")
+	local suffix = string.gsub(rest, "^%.%d+", "")
 	local offsetSec = 0
-	if suffix == "" or suffix == "Z" or suffix == "z" then
-		offsetSec = 0
-	else
+	if suffix ~= "" and suffix ~= "Z" and suffix ~= "z" then
 		local sign, zh, zm = string.match(suffix, "^([%+%-])(%d%d):?(%d%d)$")
-		if sign == nil then
+		if not sign or tonumber(zh) > 23 or tonumber(zm) > 59 then
 			return nil
 		end
-		local hNum = tonumber(zh)
-		local mNum = tonumber(zm)
-		if hNum == nil or mNum == nil or hNum > 23 or mNum > 59 then
-			return nil
-		end
-		offsetSec = (hNum * 3600 + mNum * 60) * (sign == "+" and 1 or -1)
+		offsetSec = (tonumber(zh) * 3600 + tonumber(zm) * 60) * (sign == "+" and 1 or -1)
 	end
-	local year, month, day = tonumber(y), tonumber(m), tonumber(d)
 	local hour, min, sec = tonumber(hh), tonumber(mm), tonumber(ss)
-	if
-		year == nil
-		or month == nil
-		or day == nil
-		or hour == nil
-		or min == nil
-		or sec == nil
-		or month < 1
-		or month > 12
-		or day < 1
-		or day > 31
-		or hour > 23
-		or min > 59
-		or sec > 60
-	then
+	if hour > 23 or min > 59 or sec > 60 then
 		return nil
 	end
-	local base = os.time({
-		year = year,
-		month = month,
-		day = day,
-		hour = hour,
-		min = min,
-		sec = sec,
-	})
-	if type(base) ~= "number" then
+	-- Luau os.time uses UTC and normalizes invalid dates such as February 30.
+	local midnight = os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d), hour = 0 })
+	if not midnight or os.date("!%Y-%m-%d", midnight) ~= string.sub(iso, 1, 10) then
 		return nil
 	end
-	return base - offsetSec
+	return midnight + hour * 3600 + min * 60 + sec - offsetSec
 end
 
-function P.sanitizeUtf8(s)
-	if utf8.len(s) ~= nil then
-		return s
-	end
+local function sanitizeUtf8(s)
 	local out = {}
 	local i = 1
 	local len = #s
@@ -341,24 +276,17 @@ function P.truncate(s, maxLen)
 	if type(s) ~= "string" or maxLen <= 0 then
 		return ""
 	end
-	local safe = P.sanitizeUtf8(s)
-	local charCount = utf8.len(safe) or 0
+	local charCount = utf8.len(s)
+	if not charCount then
+		s = sanitizeUtf8(s)
+		charCount = utf8.len(s)
+	end
 	if charCount <= maxLen then
-		return safe
+		return s
 	end
-	if maxLen <= 3 then
-		local endByte = utf8.offset(safe, maxLen + 1)
-		if endByte == nil then
-			return safe
-		end
-		return string.sub(safe, 1, endByte - 1)
-	end
-	local keepChars = maxLen - 3
-	local endByte = utf8.offset(safe, keepChars + 1)
-	if endByte == nil then
-		return safe
-	end
-	return string.sub(safe, 1, endByte - 1) .. "..."
+	local suffix = if maxLen > 3 then "..." else ""
+	local endByte = utf8.offset(s, maxLen - #suffix + 1)
+	return string.sub(s, 1, endByte - 1) .. suffix
 end
 
 function P.expandEventSourceUrl(templateUrl, pingSeconds): string?
@@ -389,60 +317,45 @@ function P.expandEventSourceUrl(templateUrl, pingSeconds): string?
 	return expanded
 end
 
-function P.formatSender(email)
-	local fromList = email and email.from
-	if type(fromList) == "table" and #fromList > 0 then
-		local first = fromList[1]
-		if type(first) == "table" then
-			local name = P.collapseWhitespace(first.name or "")
-			local addr = P.collapseWhitespace(first.email or "")
-			if name ~= "" then
-				return P.truncate(name, 80)
-			elseif addr ~= "" then
-				return P.truncate(addr, 80)
-			end
+local function formatSender(email)
+	local first = type(email.from) == "table" and email.from[1]
+	if type(first) == "table" then
+		local sender = P.nonEmptyString(collapseWhitespace(first.name)) or collapseWhitespace(first.email)
+		if sender ~= "" then
+			return P.truncate(sender, 80)
 		end
 	end
-	return P.DEFAULT_SENDER
+	return "Unknown sender"
+end
+
+local function formatSubject(email, limit)
+	local subject = P.nonEmptyString(collapseWhitespace(email.subject)) or "(No subject)"
+	return P.truncate(subject, limit)
 end
 
 function P.formatNotification(email)
-	local sender = P.formatSender(email)
-	local subject = P.collapseWhitespace((email and email.subject) or "")
-	if subject == "" then
-		subject = "(No subject)"
-	end
-	local preview = P.collapseWhitespace((email and email.preview) or "")
-	local body = P.truncate(subject, 120)
+	local body = formatSubject(email, 120)
+	local preview = collapseWhitespace(email.preview)
 	if preview ~= "" then
 		body = body .. "\n" .. P.truncate(preview, 180)
 	end
-	return sender, body
+	return formatSender(email), body
 end
 
 function P.formatEmailListItem(email)
-	local subject = P.collapseWhitespace((email and email.subject) or "")
-	if subject == "" then
-		subject = "(No subject)"
-	end
-	local preview = P.collapseWhitespace((email and email.preview) or "")
 	return {
 		id = email.id,
-		sender = P.formatSender(email),
-		subject = P.truncate(subject, 200),
-		preview = P.truncate(preview, 256),
-		receivedAt = P.nonEmptyString(email and email.receivedAt) or "",
+		sender = formatSender(email),
+		subject = formatSubject(email, 200),
+		preview = P.truncate(collapseWhitespace(email.preview), 256),
+		receivedAt = P.nonEmptyString(email.receivedAt) or "",
 	}
 end
 
 local function isUnreadInInbox(email, inboxId)
-	return type(email) == "table"
-		and P.isId(email.id)
-		and type(email.mailboxIds) == "table"
-		and email.mailboxIds[inboxId] == true
-		and type(email.keywords) == "table"
-		and email.keywords["$seen"] ~= true
-		and email.keywords["$draft"] ~= true
+	-- coversIds has already validated both sets. The email can have changed
+	-- since Email/query selected it.
+	return email.mailboxIds[inboxId] and not email.keywords["$seen"] and not email.keywords["$draft"]
 end
 
 function P.buildUnreadEmailList(orderedIds, emailList, inboxId)
@@ -457,10 +370,6 @@ function P.buildUnreadEmailList(orderedIds, emailList, inboxId)
 		local email = byId[id]
 		if email ~= nil then
 			table.insert(items, P.formatEmailListItem(email))
-			byId[id] = nil
-			if #items == P.MAX_INBOX_ITEMS then
-				break
-			end
 		end
 	end
 	return items
@@ -485,7 +394,7 @@ function P.filterNotifiableEmails(emails, inboxId, notifiedSet)
 	local matches = {}
 	local keys = {}
 	for _, email in pairs(emails) do
-		if isUnreadInInbox(email, inboxId) and not notifiedSet[email.id] and not keys[email.id] then
+		if type(email) == "table" and isUnreadInInbox(email, inboxId) and not notifiedSet[email.id] then
 			keys[email.id] = receivedKey(email)
 			table.insert(matches, email)
 		end
@@ -499,55 +408,14 @@ function P.filterNotifiableEmails(emails, inboxId, notifiedSet)
 	return matches
 end
 
-function P.buildNotificationQueue(emails, maxPerSync, account)
-	local queue = {}
-	if type(emails) ~= "table" or #emails == 0 then
-		return queue
-	end
-	local cap = math.max(1, math.floor(maxPerSync or P.DEFAULT_MAX_NOTIFICATIONS_PER_SYNC))
-	local total = #emails
-	local individualCount = if total <= cap then total else cap - 1
-
-	for i = 1, individualCount do
-		local email = emails[i]
-		local summary, body = P.formatNotification(email)
-		table.insert(queue, {
-			summary = summary,
-			body = body,
-			ids = { email.id },
-		})
-	end
-
-	if individualCount < total then
-		local remainderIds = {}
-		for i = individualCount + 1, total do
-			table.insert(remainderIds, emails[i].id)
-		end
-		local summaryBody = if individualCount == 0
-			then tostring(total) .. " unread emails in Inbox"
-			else tostring(#remainderIds) .. " more unread emails in Inbox"
-		local summaryTitle = P.nonEmptyString(P.trim(account)) or P.DEFAULT_TITLE
-		table.insert(queue, {
-			summary = summaryTitle,
-			body = summaryBody,
-			ids = remainderIds,
-		})
-	end
-
-	return queue
-end
-
 function P.buildJmapRequest(methodCalls)
 	return {
-		using = { P.JMAP_CORE, P.JMAP_MAIL },
+		using = { JMAP_CORE, JMAP_MAIL },
 		methodCalls = methodCalls,
 	}
 end
 
 local function findMethodResponse(methodResponses, expectedCallId)
-	if type(methodResponses) ~= "table" then
-		return nil, nil
-	end
 	for _, entry in ipairs(methodResponses) do
 		if type(entry) == "table" and entry[3] == expectedCallId then
 			return entry[1], entry[2]
@@ -557,29 +425,33 @@ local function findMethodResponse(methodResponses, expectedCallId)
 end
 
 local function findInboxId(mailboxes)
-	if type(mailboxes) ~= "table" then
-		return nil
-	end
+	local byName
 	for _, mb in ipairs(mailboxes) do
-		if type(mb) == "table" and mb.role == "inbox" and P.isId(mb.id) then
-			return mb.id
+		if type(mb) == "table" and P.isId(mb.id) then
+			if mb.role == "inbox" then
+				return mb.id
+			elseif not byName and type(mb.name) == "string" and string.lower(mb.name) == "inbox" then
+				byName = mb.id
+			end
 		end
 	end
-	for _, mb in ipairs(mailboxes) do
-		if
-			type(mb) == "table"
-			and type(mb.name) == "string"
-			and string.lower(mb.name) == "inbox"
-			and P.isId(mb.id)
-		then
-			return mb.id
-		end
-	end
-	return nil
+	return byName
 end
 
-local function unreadQueryCall(accountId, inboxId, limit, position, callId)
+local function referencedGet(source, path, callId, properties)
 	return {
+		"Email/get",
+		{
+			accountId = source[2].accountId,
+			["#ids"] = { resultOf = source[3], name = source[1], path = path },
+			properties = properties or EMAIL_PROPERTIES,
+		},
+		callId,
+	}
+end
+
+local function unreadPair(accountId, inboxId, position, limit)
+	local query = {
 		"Email/query",
 		{
 			accountId = accountId,
@@ -590,15 +462,14 @@ local function unreadQueryCall(accountId, inboxId, limit, position, callId)
 					{ notKeyword = "$draft" },
 				},
 			},
-			sort = {
-				{ property = "receivedAt", isAscending = false },
-			},
+			sort = { { property = "receivedAt", isAscending = false } },
 			limit = limit,
 			position = position,
 			calculateTotal = true,
 		},
-		callId,
+		"u",
 	}
+	return query, referencedGet(query, "/ids", "ug")
 end
 
 function P.mailboxGetCall(accountId)
@@ -612,26 +483,16 @@ function P.mailboxGetCall(accountId)
 	}
 end
 
-function P.unreadQueryCalls(accountId, inboxId, limit, position)
-	local qCall = unreadQueryCall(accountId, inboxId, limit, position, "q")
+function P.initialInboxCalls(accountId, inboxId, position, limit)
+	local query, get = unreadPair(accountId, inboxId, position, limit)
 	if position > 0 then
-		return { qCall }
+		return { query, get }
 	end
-	-- A result reference supplies an actual JSON array even for an empty
-	-- account. Noctalia's json.encode serializes an empty Luau table as {}.
-	return {
-		{ "Email/query", { accountId = accountId, limit = 1 }, "probe" },
-		{
-			"Email/get",
-			{
-				accountId = accountId,
-				["#ids"] = { resultOf = "probe", name = "Email/query", path = "/ids" },
-				properties = { "id" },
-			},
-			"before",
-		},
-		qCall,
-	}
+	-- Get the account-wide Email state before the unread query (RFC 8620 §§3.3, 5.1).
+	-- A result reference supplies a JSON array even when the account is empty.
+	-- Noctalia encodes an empty Luau table as an object.
+	local probe = { "Email/query", { accountId = accountId, limit = 1 }, "probe" }
+	return { probe, referencedGet(probe, "/ids", "before", { "id" }), query, get }
 end
 
 function P.emailsGetCall(accountId, ids)
@@ -640,54 +501,17 @@ function P.emailsGetCall(accountId, ids)
 		{
 			accountId = accountId,
 			ids = ids,
-			properties = P.EMAIL_PROPERTIES,
+			properties = EMAIL_PROPERTIES,
 		},
 		"g",
 	}
 end
 
--- Both Email/get calls resolve ids by result reference, so maxIds (the session's
--- emailGetLimit) caps maxChanges (RFC 8620 §5.2) and the preview query.
+-- Both references must fit maxObjectsInGet, including on a changes page.
 function P.emailChangesFetchCalls(accountId, inboxId, sinceState, maxIds)
-	local batchLimit = maxIds or MAX_EMAIL_GET_IDS
-	return {
-		{
-			"Email/changes",
-			{
-				accountId = accountId,
-				sinceState = sinceState,
-				maxChanges = batchLimit,
-			},
-			"c",
-		},
-		{
-			"Email/get",
-			{
-				accountId = accountId,
-				["#ids"] = {
-					resultOf = "c",
-					name = "Email/changes",
-					path = "/created",
-				},
-				properties = P.EMAIL_PROPERTIES,
-			},
-			"g",
-		},
-		unreadQueryCall(accountId, inboxId, math.min(P.MAX_INBOX_ITEMS, batchLimit), nil, "u"),
-		{
-			"Email/get",
-			{
-				accountId = accountId,
-				["#ids"] = {
-					resultOf = "u",
-					name = "Email/query",
-					path = "/ids",
-				},
-				properties = P.EMAIL_PROPERTIES,
-			},
-			"ug",
-		},
-	}
+	local query, get = unreadPair(accountId, inboxId, 0, math.min(P.MAX_INBOX_ITEMS, maxIds))
+	local changes = { "Email/changes", { accountId = accountId, sinceState = sinceState, maxChanges = maxIds }, "c" }
+	return { changes, referencedGet(changes, "/created", "g"), query, get }
 end
 
 function P.emailMarkReadCall(accountId, emailId)
@@ -790,17 +614,20 @@ local function coversIds(ids, result)
 	return next(missing) == nil
 end
 
--- Both scans and incremental previews request a positive limit and a total.
-local function validUnreadWindow(query, position, limit)
-	local size = #query.ids
-	return type(query.total) == "number"
-		and query.total % 1 == 0
-		and position + size <= query.total
-		and (size > 0 or position == query.total)
-		and (limit == nil or size <= limit)
+function P.initialEmailState(calls, responses)
+	if calls[1][3] ~= "probe" then
+		return nil
+	end
+	local name, result = findMethodResponse(responses, "before")
+	if name == "Email/get" and type(result) == "table" then
+		return P.nonEmptyString(result.state)
+	end
+	return nil
 end
 
-local function parseUnreadPair(responses)
+-- The total and previews are one snapshot. A failed pair must not replace
+-- either half, even when the same request successfully fetched changes.
+function P.parseUnreadPair(responses, position, limit)
 	local qName, query = findMethodResponse(responses, "u")
 	local gName, result = findMethodResponse(responses, "ug")
 	if
@@ -808,36 +635,16 @@ local function parseUnreadPair(responses)
 		or type(query) ~= "table"
 		or gName ~= "Email/get"
 		or not coversIds(query.ids, result)
-		or (query.position ~= nil and query.position ~= 0)
-		or not validUnreadWindow(query, 0, P.MAX_INBOX_ITEMS)
+		or (query.position ~= nil and query.position ~= position)
+		or type(query.total) ~= "number"
+		or query.total % 1 ~= 0
+		or position + #query.ids > query.total
+		or (#query.ids == 0 and position < query.total)
+		or #query.ids > limit
 	then
 		return nil
 	end
-	return { query = query, list = result.list, notFound = result.notFound }
-end
-
-function P.parseUnreadQueryResponse(methodResponses, position, limit)
-	local before = nil
-	if position == 0 then
-		local name, probe = findMethodResponse(methodResponses, "before")
-		before = name == "Email/get" and type(probe) == "table" and P.nonEmptyString(probe.state)
-		if not before then
-			return nil, "missing pre-scan Email state"
-		end
-	end
-	local qName, query = findMethodResponse(methodResponses, "q")
-	if
-		qName ~= "Email/query"
-		or type(query) ~= "table"
-		or type(position) ~= "number"
-		or not idSet(query.ids)
-		or not P.nonEmptyString(query.queryState)
-		or query.position ~= position
-		or not validUnreadWindow(query, position, limit)
-	then
-		return nil, "invalid unread query page", before
-	end
-	return query, nil, before
+	return { query = query, list = result.list, notFound = result.notFound, state = result.state }
 end
 
 function P.parseEmailsGetResponse(methodResponses, expectedIds)
@@ -850,44 +657,39 @@ end
 
 function P.parseEmailChangesResponse(methodResponses, sinceState)
 	local cName, cData = findMethodResponse(methodResponses, "c")
-	local unreadSnapshot = parseUnreadPair(methodResponses)
 
 	if cName == "error" and type(cData) == "table" and cData.type == "cannotCalculateChanges" then
-		return {
-			kind = "cannotCalculateChanges",
-			unread = unreadSnapshot,
-		}, nil
+		return { kind = "cannotCalculateChanges" }
 	end
 
 	local newState = type(cData) == "table" and P.nonEmptyString(cData.newState) or nil
 	if cName ~= "Email/changes" or newState == nil or type(cData.hasMoreChanges) ~= "boolean" then
-		return nil, "unexpected Email/changes response", unreadSnapshot
+		return nil, "unexpected Email/changes response"
 	end
 	if sinceState ~= nil and cData.oldState ~= nil and cData.oldState ~= sinceState then
-		return nil, "Email/changes returned a different starting state", unreadSnapshot
+		return nil, "Email/changes returned a different starting state"
 	end
 	if (cData.updated ~= nil and not idSet(cData.updated)) or (cData.destroyed ~= nil and not idSet(cData.destroyed)) then
-		return nil, "invalid Email/changes IDs", unreadSnapshot
+		return nil, "invalid Email/changes IDs"
 	end
 
 	local gName, gData = findMethodResponse(methodResponses, "g")
 	if gName ~= "Email/get" or not coversIds(cData.created, gData) then
-		return nil, "incomplete Email/get response", unreadSnapshot
+		return nil, "incomplete Email/get response"
 	end
 
 	return {
 		kind = "changes",
 		newState = newState,
-		hasMoreChanges = cData.hasMoreChanges == true,
+		hasMoreChanges = cData.hasMoreChanges,
 		created = gData,
 		updated = cData.updated or {},
 		destroyed = cData.destroyed or {},
-		unread = unreadSnapshot,
 	}, nil
 end
 
 local function sanitizeServerReason(raw, fallback)
-	local cleaned = P.nonEmptyString(P.truncate(P.collapseWhitespace(raw), 160))
+	local cleaned = P.nonEmptyString(P.truncate(collapseWhitespace(raw), 160))
 	return cleaned or fallback
 end
 
@@ -939,7 +741,7 @@ function P.parseSession(decoded, pingSeconds)
 	end
 	local apiUrl = decoded.apiUrl
 	local primaryAccounts = type(decoded.primaryAccounts) == "table" and decoded.primaryAccounts
-	local accountId = primaryAccounts and P.nonEmptyString(primaryAccounts[P.JMAP_MAIL]) or nil
+	local accountId = primaryAccounts and P.nonEmptyString(primaryAccounts[JMAP_MAIL]) or nil
 	if not P.isHttpsUrl(apiUrl) or not P.isId(accountId) then
 		return nil
 	end
@@ -968,10 +770,16 @@ function P.parseSession(decoded, pingSeconds)
 	end
 	-- RFC 8620 §§2, 5.1: an Email/get naming more ids than maxObjectsInGet fails with requestTooLarge.
 	local emailGetLimit = MAX_EMAIL_GET_IDS
+	local maxCalls = 4 -- the largest request this client makes
 	local caps = type(decoded.capabilities) == "table" and decoded.capabilities
-	local core = type(caps) == "table" and caps[P.JMAP_CORE]
-	if type(core) == "table" and type(core.maxObjectsInGet) == "number" and core.maxObjectsInGet >= 1 then
-		emailGetLimit = math.min(emailGetLimit, math.floor(core.maxObjectsInGet))
+	local core = type(caps) == "table" and caps[JMAP_CORE]
+	if type(core) == "table" then
+		if type(core.maxObjectsInGet) == "number" and core.maxObjectsInGet >= 1 then
+			emailGetLimit = math.min(emailGetLimit, math.floor(core.maxObjectsInGet))
+		end
+		if type(core.maxCallsInRequest) == "number" then
+			maxCalls = math.floor(core.maxCallsInRequest)
+		end
 	end
 	return {
 		apiUrl = apiUrl,
@@ -980,6 +788,7 @@ function P.parseSession(decoded, pingSeconds)
 		accountName = accountName,
 		isReadOnly = isReadOnly,
 		emailGetLimit = emailGetLimit,
+		maxCalls = maxCalls,
 	}
 end
 
@@ -1059,7 +868,7 @@ function P.createSseFrameParser()
 				payload = string.sub(payload, 2)
 			end
 			local addedBytes = #payload + (if #sseData > 0 then 1 else 0)
-			if sseBytes + addedBytes > P.MAX_SSE_EVENT_BYTES then
+			if sseBytes + addedBytes > MAX_SSE_EVENT_BYTES then
 				oversized = true
 				sseData = {}
 				sseBytes = 0

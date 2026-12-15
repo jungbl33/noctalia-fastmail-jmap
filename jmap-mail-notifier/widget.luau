@@ -2,24 +2,20 @@
 
 local protocol = require("./lib/protocol.luau")
 
-local lastSyncRequestAt = 0
+local status
 
-local function render()
-	local rawInbox = noctalia.state.get("inbox")
-	local inbox = type(rawInbox) == "table" and rawInbox or {}
-	local rawStatus = noctalia.state.get("status")
-	local status = type(rawStatus) == "string" and rawStatus or "starting"
-	local rawDetail = noctalia.state.get("status_detail")
-	local statusDetail = type(rawDetail) == "string" and rawDetail or ""
-	local rawAccount = noctalia.state.get("account")
-	local account = type(rawAccount) == "string" and rawAccount or protocol.trim(noctalia.getConfig("account_label"))
-
+local function render(inbox)
+	inbox = type(inbox) == "table" and inbox or {}
+	local emails = inbox.emails or {}
+	status = inbox.status or "starting"
+	local statusDetail = inbox.statusDetail or ""
+	local account = inbox.account or protocol.trim(noctalia.getConfig("account_label"))
 	local needsSetup = status == "unconfigured" or status == "invalid_config"
 	local cached = status == "offline"
 		or status == "suspended"
 		or status == "resuming"
 		or (status == "retrying" and statusDetail ~= "")
-	local count = type(inbox.count) == "number" and inbox.count or 0
+	local count = inbox.count or 0
 	local showCount = not needsSetup and count > 0
 	barWidget.setGlyph(showCount and "mail-filled" or "mail")
 	barWidget.setText(showCount and tostring(count) or "")
@@ -38,39 +34,30 @@ local function render()
 	else
 		table.insert(rows, {
 			key = cached and "Last unread count" or "Unread",
-			value = type(inbox.count) == "number" and tostring(inbox.count) or "—",
+			value = inbox.count and tostring(inbox.count) or "—",
 		})
 		table.insert(rows, { key = "Status", value = status })
 		if status == "retrying" and statusDetail ~= "" then
 			table.insert(rows, { key = "Error", value = statusDetail })
 		end
-		if
-			count > 0
-			and type(inbox.emails) == "table"
-			and #inbox.emails > 0
-			and type(inbox.emails[1].subject) == "string"
-		then
-			table.insert(rows, { key = "Latest", value = protocol.truncate(inbox.emails[1].subject, 80) })
+		if count > 0 and emails[1] then
+			table.insert(rows, { key = "Latest", value = protocol.truncate(emails[1].subject, 80) })
 		end
 	end
 	barWidget.setTooltip(rows)
 end
 
 -- Noctalia does not replay writes made before a watcher was registered.
-for _, key in ipairs({ "inbox", "status", "status_detail", "account" }) do
-	noctalia.state.watch(key, render)
-end
-render()
+noctalia.state.watch("inbox", render)
+render(noctalia.state.get("inbox") or { emails = {} })
 
 function onClick()
 	noctalia.togglePanel(protocol.PANEL_ID)
 end
 
 function onRightClick()
-	local status = noctalia.state.get("status")
 	if status == "offline" or status == "suspended" then
 		return
 	end
-	lastSyncRequestAt = math.max(lastSyncRequestAt + 1, noctalia.nowMs())
-	noctalia.state.set("sync_requested_at", lastSyncRequestAt)
+	noctalia.state.set("sync_requested_at", noctalia.nowMs())
 end

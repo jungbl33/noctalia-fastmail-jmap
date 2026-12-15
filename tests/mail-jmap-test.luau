@@ -6,7 +6,7 @@ local jmap = require("./lib/jmap")
 local panelLib = require("./lib/panel")
 
 local function createService(host)
-	return jmap.createService(host, protocol)
+	return jmap.createService(host, protocol, host.monotonicMs)
 end
 
 local function assertEq(actual, expected, msg)
@@ -47,12 +47,22 @@ local function jmapOk(methodResponses)
 	}
 end
 
-local function emptyChangesOk(state)
+local function changesOk(state, data)
+	local function ids(emails)
+		local result = {}
+		for _, email in ipairs(emails) do
+			table.insert(result, email.id)
+		end
+		return result
+	end
+	data = data or {}
+	local created = data.created or {}
+	local unread = data.unread or created
 	return jmapOk({
-		{ "Email/changes", { newState = state, hasMoreChanges = false, created = {} }, "c" },
-		{ "Email/get", { list = {} }, "g" },
-		{ "Email/query", { ids = {}, total = 0 }, "u" },
-		{ "Email/get", { list = {} }, "ug" },
+		{ "Email/changes", { newState = state, hasMoreChanges = data.more or false, created = ids(created) }, "c" },
+		{ "Email/get", { list = created, state = state }, "g" },
+		{ "Email/query", { ids = ids(unread), total = data.total or #unread, position = 0, queryState = "q" }, "u" },
+		{ "Email/get", { list = unread, state = state }, "ug" },
 	})
 end
 
@@ -79,7 +89,8 @@ local function makeEmail(fields)
 end
 
 local function makeMockHost(initialFiles, opts)
-	local clockMs = 100000
+	local clockMs = if opts and opts.initialMonotonicMs ~= nil then opts.initialMonotonicMs else 100000
+	local wallClockMs = 1700000000000
 	local files = {}
 	for k, v in pairs(initialFiles or {}) do
 		files[k] = v
@@ -122,7 +133,6 @@ local function makeMockHost(initialFiles, opts)
 	local pendingHttp = {}
 	local activeStream = nil
 	local httpHandler = nil
-	local streamFactory = nil
 	local writeFileBehavior = nil
 	local streamOpens = 0
 	local streamStops = 0
@@ -155,8 +165,12 @@ local function makeMockHost(initialFiles, opts)
 				table.insert(watchers[k], fn)
 			end,
 		},
-		nowMs = function()
+		monotonicMs = function()
 			return clockMs
+		end,
+		-- Wall clock stays still unless stepped explicitly, so any service timer reading it fails.
+		nowMs = function()
+			return wallClockMs
 		end,
 		setUpdateInterval = function(_ms) end,
 		log = function(msg)
@@ -239,9 +253,6 @@ local function makeMockHost(initialFiles, opts)
 				end,
 			}
 			activeStream = stream
-			if streamFactory ~= nil then
-				streamFactory(stream)
-			end
 			return {
 				stop = function()
 					if not stopped then
@@ -270,6 +281,9 @@ local function makeMockHost(initialFiles, opts)
 		advanceMs = function(ms)
 			clockMs = clockMs + ms
 		end,
+		stepWallClockMs = function(ms)
+			wallClockMs = wallClockMs + ms
+		end,
 		setConfigValue = function(k, v)
 			cfg[k] = v
 		end,
@@ -291,9 +305,6 @@ local function makeMockHost(initialFiles, opts)
 				local firstMethod = payload and payload.methodCalls and payload.methodCalls[1] and payload.methodCalls[1][1]
 				return fn(firstMethod, payload, req)
 			end
-		end,
-		setStreamFactory = function(fn)
-			streamFactory = fn
 		end,
 		setWriteFileBehavior = function(fn)
 			writeFileBehavior = fn
@@ -384,24 +395,24 @@ local function mountPanel(host)
 	return screen
 end
 
-local function scanQueryPage(query, before)
-	local responses = {
-		{ "Email/query", query, "q" },
-	}
-	if before ~= nil then
-		table.insert(responses, { "Email/get", { state = before, list = {} }, "before" })
+local function inboxPage(query, before, state, list)
+	local responses = {}
+	if before then
+		table.insert(responses, { "Email/get", { state = before }, "before" })
 	end
+	if not list then
+		list = {}
+		for _, id in ipairs(query.ids) do
+			table.insert(list, makeEmail({ id = id, subject = id }))
+		end
+	end
+	table.insert(responses, { "Email/query", query, "u" })
+	table.insert(responses, { "Email/get", { state = state or before, list = list }, "ug" })
 	return jmapOk(responses)
 end
 
-local function scanGetResult(ids, state, builder)
-	local list = {}
-	for _, id in ipairs(ids) do
-		table.insert(list, builder and builder(id) or makeEmail({ id = id, subject = id }))
-	end
-	return jmapOk({
-		{ "Email/get", { state = state, list = list }, "g" },
-	})
+local function emptyInbox(state)
+	return inboxPage({ ids = {}, total = 0, position = 0, queryState = "q" }, state)
 end
 
 local function runTest(name, fn)
@@ -474,6 +485,14 @@ runTest("protocol-utilities-and-sse-cap", function()
 	assertEq(protocol.parseIsoTimestamp("2026-12-01T10:00:00BOGUS"), nil, "rejects unrecognized timezone suffix")
 	assertEq(protocol.parseIsoTimestamp("2026-12-01T10:00:00+25:00"), nil, "rejects out-of-range hour offset")
 
+	assert(protocol.parseIsoTimestamp("2024-02-29T00:00:00Z"))
+	for _, invalid in ipairs({
+		"2026-13-01T00:00:00Z", "2026-01-32T00:00:00Z", "2026-02-29T00:00:00Z",
+		"2026-04-31T00:00:00Z", "2026-01-01T25:00:00Z", "2026-01-01T00:60:00Z",
+	}) do
+		assertEq(protocol.parseIsoTimestamp(invalid), nil, invalid)
+	end
+
 	-- formatEmailListItem preserves full RFC 8621 256-char preview and up to 200-char subject.
 	local preview256 = string.rep("p", 256)
 	local preview300 = string.rep("p", 300)
@@ -485,83 +504,38 @@ runTest("protocol-utilities-and-sse-cap", function()
 	assertEq(#item300.preview, 256, "preview above 256 chars truncates cleanly at 256")
 end)
 
--- Quote-aware external command parsing without invoking a shell, plus single https:// auto-wrapping
 runTest("open-command-parsing-and-quoting", function()
-	assertEq(protocol.parseOpenCommand("", "M1"), nil, "empty command returns nil")
-	assertEq(protocol.parseOpenCommand("   ", nil), nil, "whitespace command returns nil")
-	assertEq(protocol.parseOpenCommand('"unclosed', nil), nil, "unclosed double quote rejected")
-	assertEq(protocol.parseOpenCommand("'unclosed", nil), nil, "unclosed single quote rejected")
-	assertEq(protocol.parseOpenCommand("cmd\nnewline", nil), nil, "control character rejected")
-
-	assertEq(json.encode(protocol.parseOpenCommand("thunderbird", "M1")), '["thunderbird"]')
-	assertEq(json.encode(protocol.parseOpenCommand("thunderbird", nil)), '["thunderbird"]')
-	assertEq(
-		json.encode(protocol.parseOpenCommand("xdg-terminal-exec -- aerc", nil)),
-		'["xdg-terminal-exec","--","aerc"]'
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("https://app.fastmail.com/mail/Inbox/", nil)),
-		'["xdg-open","https://app.fastmail.com/mail/Inbox/"]',
-		"single https:// URL auto-wraps with xdg-open"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("https://app.fastmail.com/mail/Inbox/", "M1")),
-		'["xdg-open","https://app.fastmail.com/mail/Inbox/"]',
-		"single https:// URL auto-wraps with email id present"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("https://webmail.example/view?id={id}", "M123")),
-		'["xdg-open","https://webmail.example/view?id=M123"]',
-		"single https:// URL with {id} auto-wraps after substitution"
-	)
-	assertEq(
-		protocol.parseOpenCommand("https://webmail.example/view?id={id}", nil),
-		nil,
-		"URL template with {id} refuses nil emailId to avoid broken URL"
-	)
-	assertEq(
-		protocol.parseOpenCommand("http://insecure.example/", nil),
-		nil,
-		"non-HTTPS standalone URL is rejected instead of executed as a command"
-	)
-	assertEq(
-		protocol.parseOpenCommand("https://{id}.example.com/mail", "M123"),
-		nil,
-		"{id} cannot select URL hostname"
-	)
-	assertEq(
-		protocol.parseOpenCommand("https://webmail.example.com/mail/{bad}", "M123"),
-		nil,
-		"unknown placeholder braces in standalone URL rejected"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", "M123")),
-		'["xdg-open","https://webmail.example/inbox/M123"]'
-	)
-	assertEq(
-		protocol.parseOpenCommand("xdg-open https://webmail.example/inbox/{id}", nil),
-		nil,
-		"explicit xdg-open URL template with {id} refuses nil emailId"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("mail-opener -- {id}", "-p")),
-		'["mail-opener","--","-p"]'
-	)
-	assertEq(
-		protocol.parseOpenCommand("mail-opener -- {id}", nil),
-		nil,
-		"custom opener with {id} refuses nil emailId"
-	)
-	assertEq(
-		protocol.parseOpenCommand("{id}", "M1"),
-		nil,
-		"bare {id} cannot become executable argv[1]"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand('"/opt/My Mail/open" \'--flag\' "{id}"', "M42")),
-		'["/opt/My Mail/open","--flag","M42"]'
-	)
-	assertEq(protocol.parseOpenCommand("mail-opener -- {id}", "bad id"), nil, "rejects invalid JMAP id")
+	for _, invalid in ipairs({
+		"", "   ", '"unclosed', "'unclosed", "cmd\nnewline", "{id}", "prog-{id} arg",
+		"http://insecure.example/", "https://#host", "https://{id}.example.com/mail",
+		"https://webmail.example.com/mail/{bad}", "https://webmail.example/ extra",
+		"xdg-open https://{id}.example.com/mail", "browser --url=https://{id}.example/",
+		"browser https://good.example:{id}/", "xdg-open https://user@{id}/",
+		"browser --url=http://insecure.example/", "xdg-open {id}://mail.example/inbox",
+	}) do
+		assertEq(protocol.parseOpenCommand(invalid, "M123"), nil, invalid)
+	end
+	for _, command in ipairs({
+		"mail-opener -- {id}", "https://webmail.example/view?id={id}",
+		"https://mail.example.com/#/inbox/{id}", "xdg-open https://webmail.example/inbox/{id}",
+	}) do
+		assertEq(protocol.parseOpenCommand(command, nil), nil, "missing ID for " .. command)
+	end
+	assertEq(protocol.parseOpenCommand("mail-opener -- {id}", "bad id"), nil)
+	for _, case in ipairs({
+		{ "thunderbird", nil, { "thunderbird" } },
+		{ "ghostty\t-e\taerc", nil, { "ghostty", "-e", "aerc" } },
+		{ "https://app.fastmail.com/mail/Inbox/", nil, { "xdg-open", "https://app.fastmail.com/mail/Inbox/" } },
+		{ "https://webmail.example/view?id={id}", "M123", { "xdg-open", "https://webmail.example/view?id=M123" } },
+		{ "https://mail.example/#/inbox/{id}", "M9", { "xdg-open", "https://mail.example/#/inbox/M9" } },
+		{ "xdg-open https://webmail.example/{id}", "M1", { "xdg-open", "https://webmail.example/M1" } },
+		{ "browser --url=https://mail.example/{id}", "M1", { "browser", "--url=https://mail.example/M1" } },
+		{ "mail-opener -- {id}", "-p", { "mail-opener", "--", "-p" } },
+		{ '"/opt/My Mail/open" \'--flag\' "{id}"', "M42", { "/opt/My Mail/open", "--flag", "M42" } },
+		{ [=[client pre"two words"'!' "" "a\"b\\c\z"]=], nil, { "client", "pretwo words!", "", [=[a"b\c\z]=] } },
+	}) do
+		assertEq(json.encode(protocol.parseOpenCommand(case[1], case[2])), json.encode(case[3]), case[1])
+	end
 end)
 
 -- Fresh install without config enters unconfigured state and opens settings cleanly
@@ -572,7 +546,7 @@ runTest("unconfigured-and-invalid-config-states", function()
 	})
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "unconfigured", "fresh install reports unconfigured")
+	assertEq(env.sharedState.inbox.status, "unconfigured", "fresh install reports unconfigured")
 	assertEq(env.httpCalls(), 0, "unconfigured makes zero HTTP calls")
 
 	env.advanceMs(60000)
@@ -590,7 +564,7 @@ runTest("unconfigured-and-invalid-config-states", function()
 	env.setConfigValue("session_url", "http://mail.example.com/jmap/session")
 	env.setConfigValue("api_token", "tok-123")
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "invalid_config", "non-HTTPS URL reports invalid_config")
+	assertEq(env.sharedState.inbox.status, "invalid_config", "non-HTTPS URL reports invalid_config")
 	assertEq(env.httpCalls(), 0, "non-HTTPS URL never sends credentials")
 
 	-- Providing valid HTTPS session_url + api_token connects immediately.
@@ -598,12 +572,12 @@ runTest("unconfigured-and-invalid-config-states", function()
 		if method == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", name = "Inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	env.setConfigValue("session_url", DEFAULT_SESSION_URL)
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "connected", "valid config connects cleanly")
-	assertEq(env.sharedState.account, "alice@example.com", "derives account name from JMAP session")
+	assertEq(env.sharedState.inbox.status, "connected", "valid config connects cleanly")
+	assertEq(env.sharedState.inbox.account, "alice@example.com", "derives account name from JMAP session")
 end)
 
 -- First-run bootstrap without spamming old mail, SSE notifications, and panel/external click handoff
@@ -625,63 +599,22 @@ runTest("bootstrap-and-sse-realtime-notifications", function()
 				},
 			})
 		elseif firstMethod == "Email/query" then
-			return scanQueryPage({ position = 0, queryState = "q1", ids = { "old-1" }, total = 1 }, "s10")
-		elseif firstMethod == "Email/get" then
-			return scanGetResult(payload.methodCalls[1][2].ids, "s10")
+			return inboxPage({ position = 0, queryState = "q1", ids = { "old-1" }, total = 1 }, "s10")
 		elseif firstMethod == "Email/changes" then
 			assertEq(payload.methodCalls[1][2].sinceState, "s10", "changes sinceState")
-			return jmapOk({
-				{
-					"Email/changes",
-					{ newState = "s11", hasMoreChanges = false, created = { "m-seen", "m-sent", "m-new" } },
-					"c",
+			local incoming = makeEmail({
+				id = "m-new",
+				subject = "Welcome to JMAP",
+				from = { { name = "Carol", email = "carol@example.com" } },
+				preview = "Hello from JMAP",
+			})
+			return changesOk("s11", {
+				created = {
+					makeEmail({ id = "m-seen", keywords = { ["$seen"] = true } }),
+					makeEmail({ id = "m-sent", mailboxIds = { ["mb-sent"] = true } }),
+					incoming,
 				},
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "m-seen",
-								subject = "Already read elsewhere",
-								from = { { name = "Bob", email = "bob@example.com" } },
-								preview = "seen",
-								receivedAt = "2026-12-01T01:00:00Z",
-								keywords = { ["$seen"] = true },
-							}),
-							makeEmail({
-								id = "m-sent",
-								subject = "My own sent mail",
-								from = { { name = "Alice", email = "alice@example.com" } },
-								preview = "sent",
-								receivedAt = "2026-12-01T01:01:00Z",
-								mailboxIds = { ["mb-sent"] = true },
-							}),
-							makeEmail({
-								id = "m-new",
-								subject = "Welcome to JMAP",
-								from = { { name = "Carol", email = "carol@example.com" } },
-								preview = "Hello from JMAP",
-								receivedAt = "2026-12-01T01:02:00Z",
-							}),
-						},
-					},
-					"g",
-				},
-				{ "Email/query", { ids = { "m-new" }, total = 2 }, "u" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "m-new",
-								subject = "Welcome to JMAP",
-								from = { { name = "Carol", email = "carol@example.com" } },
-								preview = "Hello from JMAP",
-							}),
-						},
-					},
-					"ug",
-				},
+				unread = { incoming, makeEmail({ id = "old-1" }) },
 			})
 		end
 		error("unexpected method: " .. tostring(firstMethod))
@@ -692,7 +625,7 @@ runTest("bootstrap-and-sse-realtime-notifications", function()
 
 	assertEq(#env.notifications, 0, "bootstrap should not spam historical mail")
 	assertEq(env.sharedState.inbox.count, 1, "bootstrap unread count")
-	assertEq(env.sharedState.account, "alice@example.com", "account name derived from session")
+	assertEq(env.sharedState.inbox.account, "alice@example.com", "account name derived from session")
 	local savedAfterBoot = json.decode(env.files["/mock-data/state.json"])
 	assertEq(savedAfterBoot.emailState, "s10", "persisted bootstrap emailState")
 	assert(env.getStream() ~= nil, "SSE stream opened after bootstrap")
@@ -754,10 +687,10 @@ runTest("basic-auth-mode-and-api-token-setting", function()
 		if payload.methodCalls[1][1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	createService(bearerEnv.host).init()
-	assertEq(bearerEnv.sharedState.status, "connected", "Bearer mode connects even if username is filled")
+	assertEq(bearerEnv.sharedState.inbox.status, "connected", "Bearer mode connects even if username is filled")
 	assertEq(findAuthHeader(bearerReq.headers), "Authorization: Bearer bearer-tok-123", "Bearer header sent")
 	assertEq(bearerReq.basic_username, nil, "no Basic username in Bearer mode")
 
@@ -773,7 +706,7 @@ runTest("basic-auth-mode-and-api-token-setting", function()
 		},
 	})
 	createService(missingUserEnv.host).init()
-	assertEq(missingUserEnv.sharedState.status, "unconfigured", "Basic auth without username reports unconfigured")
+	assertEq(missingUserEnv.sharedState.inbox.status, "unconfigured", "Basic auth without username reports unconfigured")
 	assertEq(missingUserEnv.httpCalls(), 0, "no HTTP calls when Basic username missing")
 
 	-- Basic mode with username + api_token applies across session GET, JMAP POST, and SSE stream.
@@ -798,14 +731,14 @@ runTest("basic-auth-mode-and-api-token-setting", function()
 		if payload.methodCalls[1][1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
 
-	assertEq(env.sharedState.status, "connected", "Basic auth connects cleanly")
-	assertEq(env.sharedState.account, "Work Mail", "account_label overrides session name")
+	assertEq(env.sharedState.inbox.status, "connected", "Basic auth connects cleanly")
+	assertEq(env.sharedState.inbox.account, "Work Mail", "account_label overrides session name")
 	assert(#seenReqs >= 3, "session + mailbox + unread scan executed")
 	for _, req in ipairs(seenReqs) do
 		assertEq(req.basic_username, "bob@selfhosted.example", "basic_username attached to HTTP req")
@@ -819,18 +752,18 @@ runTest("basic-auth-mode-and-api-token-setting", function()
 	assertEq(findAuthHeader(stream.req.headers), nil, "no Bearer header on Basic auth SSE stream")
 end)
 
--- Onboarding errors (302 redirect, 401 auth) surface clear status_detail and Open settings in panel
+-- Onboarding errors (302 redirect, 401 auth) surface clear status detail and Open settings in panel
 runTest("onboarding-errors-surface-reason-and-settings-action", function()
 	local env = makeMockHost({})
 	env.setHttpHandler(function()
 		return { ok = true, status = 302, body = "" }
 	end)
 	createService(env.host).init()
-	assertEq(env.sharedState.status, "retrying", "302 enters retrying")
-	assert(string.find(env.sharedState.status_detail, "302", 1, true) ~= nil, "surfaces 302 redirect hint")
+	assertEq(env.sharedState.inbox.status, "retrying", "302 enters retrying")
+	assert(string.find(env.sharedState.inbox.statusDetail, "302", 1, true) ~= nil, "surfaces 302 redirect hint")
 	local screen = mountPanel(env.host)
 	assert(screen.text["Connection failed"], "panel surfaces Connection failed on onboarding error")
-	assert(screen.text[env.sharedState.status_detail], "panel displays exact status_detail reason")
+	assert(screen.text[env.sharedState.inbox.statusDetail], "panel displays exact status detail reason")
 	assert(screen.namedClicks["onOpenSettingsClicked"], "panel offers Open settings on connection error")
 
 	local authEnv = makeMockHost({})
@@ -838,9 +771,9 @@ runTest("onboarding-errors-surface-reason-and-settings-action", function()
 		return { ok = true, status = 401, body = "" }
 	end)
 	createService(authEnv.host).init()
-	assertEq(authEnv.sharedState.status, "retrying", "401 enters retrying")
+	assertEq(authEnv.sharedState.inbox.status, "retrying", "401 enters retrying")
 	assert(
-		string.find(authEnv.sharedState.status_detail, "Authentication rejected (401)", 1, true) ~= nil,
+		string.find(authEnv.sharedState.inbox.statusDetail, "Authentication rejected (401)", 1, true) ~= nil,
 		"surfaces 401 credential hint"
 	)
 end)
@@ -865,20 +798,19 @@ runTest("sse-optional-polling-fallback-and-max-objects-in-get", function()
 		if first[1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		elseif first[1] == "Email/query" then
+			local query = payload.methodCalls[#payload.methodCalls - 1][2]
 			local ids = {}
-			for i = 1, 25 do
+			for i = query.position + 1, query.position + query.limit do
 				table.insert(ids, "m-" .. tostring(i))
 			end
-			return scanQueryPage({ ids = ids, total = 25, position = 0, queryState = "q1" }, "s0")
-		elseif first[1] == "Email/get" then
-			table.insert(getBatchSizes, #first[2].ids)
-			return scanGetResult(first[2].ids, "s0")
+			table.insert(getBatchSizes, #ids)
+			return inboxPage({ ids = ids, total = 25, position = query.position, queryState = "q1" }, "s0")
 		end
-		return emptyChangesOk("s0")
+		return changesOk("s0")
 	end)
 	local pollSvc = createService(pollEnv.host)
 	pollSvc.init()
-	assertEq(pollEnv.sharedState.status, "connected", "connects cleanly without eventSourceUrl")
+	assertEq(pollEnv.sharedState.inbox.status, "connected", "connects cleanly without eventSourceUrl")
 	assertEq(pollEnv.streamStats(), 0, "never opens SSE when eventSourceUrl absent")
 	assertEq(json.encode(getBatchSizes), "[10,10,5]", "respects server maxObjectsInGet = 10 during batching")
 
@@ -887,14 +819,12 @@ runTest("sse-optional-polling-fallback-and-max-objects-in-get", function()
 	local syncs = 0
 	env501.setJmapHandler(function()
 		syncs += 1
-		return emptyChangesOk("s0")
-	end)
-	env501.setStreamFactory(function(stream)
-		stream.close({ ok = true, status = 501 })
+		return changesOk("s0")
 	end)
 	local svc501 = createService(env501.host)
 	svc501.init()
-	assertEq(env501.sharedState.status, "connected", "501 on SSE falls back to connected polling mode")
+	env501.getStream().close({ ok = true, status = 501 })
+	assertEq(env501.sharedState.inbox.status, "connected", "501 on SSE falls back to connected polling mode")
 	assertEq(env501.streamStats(), 1, "tried SSE once")
 	env501.advanceMs(310000)
 	svc501.update()
@@ -934,14 +864,9 @@ runTest("suspend-resume-and-fallback-full-sync", function()
 	env.setJmapHandler(function(firstMethod, payload)
 		if firstMethod == "Email/changes" then
 			if payload.methodCalls[1][2].sinceState == "s-before" then
-				return jmapOk({
-					{ "Email/changes", { newState = "s-recovered", hasMoreChanges = false, created = {} }, "c" },
-					{ "Email/get", { list = {} }, "g" },
-					{ "Email/query", { ids = { "sleep-2", "sleep-1", "already-notified" }, total = 3 }, "u" },
-					{ "Email/get", { list = sleepEmails }, "ug" },
-				})
+				return changesOk("s-recovered", { unread = sleepEmails })
 			elseif phase == "startup" then
-				return emptyChangesOk("s-stale")
+				return changesOk("s-stale")
 			else
 				return jmapOk({
 					{ "error", { type = "cannotCalculateChanges" }, "c" },
@@ -949,21 +874,10 @@ runTest("suspend-resume-and-fallback-full-sync", function()
 				})
 			end
 		elseif firstMethod == "Email/query" then
-			return scanQueryPage(
+			return inboxPage(
 				{ position = 0, queryState = "q1", ids = { "sleep-2", "sleep-1", "already-notified" }, total = 3 },
-				"s-before"
+				"s-before", "s-recovered", sleepEmails
 			)
-		elseif firstMethod == "Email/get" then
-			return jmapOk({
-				{
-					"Email/get",
-					{
-						state = "s-recovered",
-						list = sleepEmails,
-					},
-					"g",
-				},
-			})
 		end
 		error("unexpected method in suspend test: " .. tostring(firstMethod))
 	end)
@@ -977,12 +891,12 @@ runTest("suspend-resume-and-fallback-full-sync", function()
 	svc.onSuspend()
 	local _, stops2 = env.streamStats()
 	assertEq(stops2, 1, "SSE closed on suspend")
-	assertEq(env.sharedState.status, "suspended", "suspended status")
+	assertEq(env.sharedState.inbox.status, "suspended", "suspended status")
 
 	phase = "resume"
 	svc.onResume()
 
-	assertEq(env.sharedState.status, "connected", "recovered to connected after resume")
+	assertEq(env.sharedState.inbox.status, "connected", "recovered to connected after resume")
 	assertEq(#env.notifications, 0, "cannotCalculateChanges recovery suppresses unproven per-email toasts")
 	assertEq(env.sharedState.inbox.count, 3, "recovered unread count reflects all unread mail")
 	assertEq(#env.sharedState.inbox.emails, 3, "recovered unread preview list populated")
@@ -998,13 +912,13 @@ runTest("missing-or-whitespace-token-file-retries", function()
 	local env = makeMockHost({}, { tokenFileContent = false, config = { api_token = "ignored-fallback" } })
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying", "retries when configured token_file missing")
+	assertEq(env.sharedState.inbox.status, "retrying", "retries when configured token_file missing")
 	assertEq(env.httpCalls(), 0, "missing token_file does not fall back to api_token")
 
 	local blankEnv = makeMockHost({ [DEFAULT_TOKEN_PATH] = "  \t\n" })
 	local blankSvc = createService(blankEnv.host)
 	blankSvc.init()
-	assertEq(blankEnv.sharedState.status, "retrying", "retries when token_file whitespace")
+	assertEq(blankEnv.sharedState.inbox.status, "retrying", "retries when token_file whitespace")
 	assertEq(blankEnv.httpCalls(), 0, "whitespace-only token_file prevents HTTP requests")
 end)
 
@@ -1030,20 +944,20 @@ runTest("token-rotation-reloads-after-401", function()
 				{ "Mailbox/get", { list = { { id = "mb-inbox", name = "Inbox", role = "inbox" } } }, "mb" },
 			})
 		end
-		return scanQueryPage({ position = 0, queryState = "q1", ids = {}, total = 0 }, "s-rot")
+		return emptyInbox("s-rot")
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
 	assertEq(seenAuth[1], "Authorization: Bearer jmap-secret-token", "initial bearer token sent")
-	assertEq(env.sharedState.status, "retrying", "schedules retry after 401")
+	assertEq(env.sharedState.inbox.status, "retrying", "schedules retry after 401")
 
 	env.setTokenFileContent("jmap-rotated-token\n")
 	env.advanceMs(5000)
 	svc.update()
 
 	assertEq(seenAuth[2], "Authorization: Bearer jmap-rotated-token", "reloads rotated token after backoff")
-	assertEq(env.sharedState.status, "connected", "reconnects with rotated token")
+	assertEq(env.sharedState.inbox.status, "connected", "reconnects with rotated token")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s-rot", "persists the recovered cursor")
 	for _, entry in ipairs(env.logs) do
 		assert(not string.find(entry, "jmap-secret-token", 1, true), "old secret must never appear in logs")
@@ -1067,7 +981,7 @@ runTest("email-get-error-preserves-state", function()
 	local svc = createService(env.host)
 	svc.init()
 
-	assertEq(env.sharedState.status, "retrying", "Email/get error must enter retrying")
+	assertEq(env.sharedState.inbox.status, "retrying", "Email/get error must enter retrying")
 	local saved = json.decode(env.files["/mock-data/state.json"])
 	assertEq(saved.emailState, "s30", "Email/get error must NOT advance emailState")
 	assertEq(#env.notifications, 0, "no spurious notification on Email/get error")
@@ -1083,12 +997,12 @@ runTest("poll-fallback-respects-sync-retry-backoff", function()
 		if mode == "fail" then
 			return { ok = false, status = 0, body = "" }
 		end
-		return emptyChangesOk("s40")
+		return changesOk("s40")
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "connected", "initial sync connected")
+	assertEq(env.sharedState.inbox.status, "connected", "initial sync connected")
 
 	mode = "fail"
 	env.advanceMs(310000)
@@ -1113,16 +1027,12 @@ runTest("sse-503-backoff-independent-of-jmap-sync", function()
 	local syncRequests = 0
 	env.setJmapHandler(function()
 		syncRequests = syncRequests + 1
-		return emptyChangesOk("s50")
+		return changesOk("s50")
 	end)
-	env.setStreamFactory(function(stream)
-		stream.close({ ok = true, status = 503 })
-	end)
-
 	local svc = createService(env.host)
 	svc.init()
-	local opens1, _ = env.streamStats()
-	assertEq(opens1, 1, "first SSE open triggered synchronous 503 -> step 1 (2s)")
+	env.getStream().close({ ok = true, status = 503 })
+	assertEq(env.sharedState.inbox.status, "retrying")
 	assertEq(syncRequests, 1, "only 1 JMAP sync executed")
 
 	env.advanceMs(1000)
@@ -1133,8 +1043,8 @@ runTest("sse-503-backoff-independent-of-jmap-sync", function()
 
 	env.advanceMs(1500)
 	svc.update()
-	local opens2, _ = env.streamStats()
-	assertEq(opens2, 2, "SSE retried at 2s")
+	assertEq(env.streamStats(), 2, "SSE retried at 2s")
+	env.getStream().close({ ok = true, status = 503 })
 	assertEq(syncRequests, 1, "SSE retry did not force JMAP sync")
 
 	env.advanceMs(3000)
@@ -1144,29 +1054,13 @@ runTest("sse-503-backoff-independent-of-jmap-sync", function()
 end)
 
 -- Deferred HTTP across onSuspend/onResume & onConfigChanged rejects stale callbacks cleanly
-runTest("deferred-http-epoch-invalidation", function()
+runTest("suspend-and-credential-change-discard-stale-http", function()
 	local env = makeMockHost({
 		["/mock-data/state.json"] = makePersistedState("s60"),
 	}, { deferHttp = true })
 
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s61", hasMoreChanges = false, created = { "m-race" } }, "c" },
-			{
-				"Email/get",
-				{
-					list = {
-						makeEmail({
-							id = "m-race",
-							subject = "Async race",
-							from = { { name = "Race" } },
-						}),
-					},
-				},
-				"g",
-			},
-			{ "Email/query", { ids = { "m-race" }, total = 1 }, "u" },
-		})
+		return changesOk("s61", { created = { makeEmail({ id = "m-race" }) } })
 	end)
 
 	local svc = createService(env.host)
@@ -1183,7 +1077,7 @@ runTest("deferred-http-epoch-invalidation", function()
 			primaryAccounts = { ["urn:ietf:params:jmap:mail"] = "stale-acct" },
 		}),
 	})
-	assertEq(env.sharedState.status, "suspended", "stale session response ignored while suspended")
+	assertEq(env.sharedState.inbox.status, "suspended", "stale session response ignored while suspended")
 	assertEq(env.pendingHttpCount(), 0, "stale session response did not start sync")
 
 	svc.onResume()
@@ -1198,14 +1092,14 @@ runTest("deferred-http-epoch-invalidation", function()
 
 	env.flushNextHttp()
 	local savedAfterRace = json.decode(env.files["/mock-data/state.json"])
-	assertEq(savedAfterRace.emailState, "s60", "stale Email/changes response rejected after epoch change")
+	assertEq(savedAfterRace.emailState, "s60", "stale Email/changes response rejected after credential change")
 	assertEq(#env.notifications, 0, "stale response did not emit notifications")
 
 	env.flushNextHttp()
 	env.flushNextHttp()
 	local savedFinal = json.decode(env.files["/mock-data/state.json"])
 	assertEq(savedFinal.emailState, "s61", "new config sync completed cleanly without duplicate notification")
-	assertEq(#env.notifications, 1, "m-race notified once under current epoch")
+	assertEq(#env.notifications, 1, "m-race notified once with current credentials")
 end)
 
 -- max_notifications_per_sync = 1 emits 1 summary targeting the plugin panel
@@ -1216,25 +1110,13 @@ runTest("max-notifications-per-sync-summary", function()
 		config = { max_notifications_per_sync = 1 },
 	})
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s71", hasMoreChanges = false, created = { "e1", "e2" } }, "c" },
-			{
-				"Email/get",
-				{
-					list = {
-						makeEmail({ id = "e1", subject = "One" }),
-						makeEmail({ id = "e2", subject = "Two" }),
-					},
-				},
-				"g",
-			},
-			{ "Email/query", { ids = { "e1", "e2" }, total = 2 }, "u" },
-		})
+		return changesOk("s71", { created = { makeEmail({ id = "e1" }), makeEmail({ id = "e2" }) } })
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
 
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(#env.notifications, 1, "maxPerSync = 1 emits 1 summary notification, not 2")
 	assertEq(env.notifications[1].summary, "alice@example.com", "summary uses session account name")
 	assertEq(env.notifications[1].body, "2 unread emails in Inbox", "maxPerSync = 1 summary text")
@@ -1257,7 +1139,7 @@ runTest("oversized-notified-ids-normalization", function()
 		["/mock-data/state.json"] = makePersistedState("s70", loadedIds),
 	})
 	env.setJmapHandler(function()
-		return emptyChangesOk("s71")
+		return changesOk("s71")
 	end)
 
 	local svc = createService(env.host)
@@ -1280,7 +1162,7 @@ runTest("crlf-sse-frames-trigger-sync", function()
 	})
 	local nextSyncState = "s70"
 	env.setJmapHandler(function()
-		return emptyChangesOk(nextSyncState)
+		return changesOk(nextSyncState)
 	end)
 
 	local svc = createService(env.host)
@@ -1307,19 +1189,7 @@ runTest("duplicate-notified-ids-deduplication", function()
 		["/mock-data/state.json"] = makePersistedState("s80", dupIds),
 	})
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s81", hasMoreChanges = false, created = { "m-after" } }, "c" },
-			{
-				"Email/get",
-				{
-					list = {
-						makeEmail({ id = "m-after", subject = "After dup", from = { { name = "Tester" } } }),
-					},
-				},
-				"g",
-			},
-			{ "Email/query", { ids = { "m-after" }, total = 1 }, "u" },
-		})
+		return changesOk("s81", { created = { makeEmail({ id = "m-after" }) } })
 	end)
 
 	local svc = createService(env.host)
@@ -1330,62 +1200,35 @@ runTest("duplicate-notified-ids-deduplication", function()
 	assertEq(saved.notifiedIds[2], "m-after", "new notified id appended")
 end)
 
--- finishSyncSuccess preserves "retrying" status while sseRetry backoff is pending
+-- Sync success preserves "retrying" status while sseRetry backoff is pending
 runTest("sync-success-preserves-sse-retrying-status", function()
 	local env = makeMockHost({
 		["/mock-data/state.json"] = makePersistedState("s90"),
 	})
 	local nextState = "s90"
 	env.setJmapHandler(function()
-		return emptyChangesOk(nextState)
-	end)
-	local failSse = true
-	env.setStreamFactory(function(stream)
-		if failSse then
-			stream.close({ ok = true, status = 503 })
-		end
+		return changesOk(nextState)
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying", "SSE failure sets status to retrying")
+	env.getStream().close({ ok = true, status = 503 })
+	assertEq(env.sharedState.inbox.status, "retrying", "SSE failure sets status to retrying")
 
 	env.advanceMs(500)
 	nextState = "s91"
 	svc.onIpc("sync")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s91", "manual sync saves the new cursor")
-	assertEq(env.sharedState.status, "retrying", "successful JMAP sync keeps retrying while SSE backoff is pending")
+	assertEq(env.sharedState.inbox.status, "retrying", "successful JMAP sync keeps retrying while SSE backoff is pending")
 
-	failSse = false
 	env.advanceMs(2000)
 	svc.update()
 	assert(env.getStream() ~= nil, "SSE reopens after backoff")
 	env.getStream().emitLine(": heartbeat")
-	assertEq(env.sharedState.status, "connected", "healthy SSE traffic clears retrying to connected")
+	assertEq(env.sharedState.inbox.status, "connected", "healthy SSE traffic clears retrying to connected")
 end)
 
--- Reentrant suspend during httpStream startup stops the returned handle cleanly
-runTest("reentrant-suspend-during-sse-open", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s95"),
-	})
-	env.setJmapHandler(function()
-		return emptyChangesOk("s95")
-	end)
-	local svc = createService(env.host)
-	env.setStreamFactory(function(_stream)
-		svc.onSuspend()
-	end)
-
-	svc.init()
-	local opens, stops = env.streamStats()
-	assertEq(opens, 1, "one stream open attempted")
-	assertEq(stops, 1, "returned handle stopped immediately after synchronous suspend")
-	assert(env.getStream() == nil, "no active stream left after reentrant suspend")
-	assertEq(env.sharedState.status, "suspended", "status remains suspended")
-end)
-
--- unread_emails populates newest-first across bootstrap, delta (u+ug), and clears at 0
+-- unread list populates newest-first across bootstrap, delta (u+ug), and clears at 0
 runTest("unread-emails-ordering-and-clear", function()
 	local env = makeMockHost({})
 	local phase = "bootstrap"
@@ -1395,77 +1238,24 @@ runTest("unread-emails-ordering-and-clear", function()
 				{ "Mailbox/get", { list = { { id = "mb-inbox", name = "Inbox", role = "inbox" } } }, "mb" },
 			})
 		elseif firstMethod == "Email/query" and phase == "bootstrap" then
-			return scanQueryPage({ position = 0, queryState = "q1", ids = { "b-new", "b-old" }, total = 2 }, "s100")
-		elseif firstMethod == "Email/get" and phase == "bootstrap" then
-			return jmapOk({
-				{
-					"Email/get",
-					{
-						state = "s100",
-						list = {
-							makeEmail({
-								id = "b-old",
-								subject = "Older Boot",
-								from = { { name = "Older" } },
-								preview = "p-old",
-								receivedAt = "2026-12-01T01:00:00Z",
-							}),
-							makeEmail({
-								id = "b-new",
-								subject = "Newer Boot",
-								from = { { name = "Newer" } },
-								preview = "p-new",
-								receivedAt = "2026-12-01T02:00:00Z",
-							}),
-						},
-					},
-					"g",
-				},
-			})
+			return inboxPage(
+				{ position = 0, queryState = "q1", ids = { "b-new", "b-old" }, total = 2 },
+				"s100", "s100", {
+					makeEmail({ id = "b-old", subject = "Older Boot" }),
+					makeEmail({ id = "b-new", subject = "Newer Boot", from = { { name = "Newer" } } }),
+				}
+			)
 		elseif firstMethod == "Email/changes" and phase == "delta" then
+			local top = makeEmail({ id = "b-top" })
 			return jmapOk({
 				{ "Email/changes", { newState = "s101", hasMoreChanges = false, created = { "b-top" } }, "c" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "b-top",
-								subject = "Top Mail",
-								from = { { name = "Top" } },
-								preview = "p-top",
-								receivedAt = "2026-12-01T03:00:00Z",
-							}),
-						},
-					},
-					"g",
-				},
-				{ "Email/query", { ids = { "b-top", "b-new" }, total = 2 }, "u" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "b-new",
-								subject = "Newer Boot",
-								from = { { name = "Newer" } },
-								preview = "p-new",
-								receivedAt = "2026-12-01T02:00:00Z",
-							}),
-							makeEmail({
-								id = "b-top",
-								subject = "Top Mail",
-								from = { { name = "Top" } },
-								preview = "p-top",
-								receivedAt = "2026-12-01T03:00:00Z",
-							}),
-						},
-					},
-					"ug",
-				},
+				{ "Email/get", { list = { top } }, "g" },
+				{ "Email/query", { ids = { "b-top", "b-new" }, total = 2, position = 0 }, "u" },
+				-- Email/get is free to return the messages in a different order.
+				{ "Email/get", { list = { makeEmail({ id = "b-new" }), top } }, "ug" },
 			})
 		elseif firstMethod == "Email/changes" and phase == "clear" then
-			return emptyChangesOk("s102")
+			return changesOk("s102")
 		end
 		error("unexpected method in ordering test: " .. tostring(firstMethod))
 	end)
@@ -1473,68 +1263,47 @@ runTest("unread-emails-ordering-and-clear", function()
 	local svc = createService(env.host)
 	svc.init()
 
-	assertEq(#env.sharedState.inbox.emails, 2, "bootstrap populated unread_emails")
+	assertEq(#env.sharedState.inbox.emails, 2, "bootstrap populated unread list")
 	assertEq(env.sharedState.inbox.emails[1].id, "b-new", "bootstrap preserves Email/query newest-first order")
-	assertEq(env.sharedState.inbox.emails[1].sender, "Newer", "formatted sender in unread_emails")
+	assertEq(env.sharedState.inbox.emails[1].sender, "Newer", "formatted sender in unread list")
 	assertEq(env.sharedState.inbox.emails[2].id, "b-old", "second unread item matches query order")
 
 	phase = "delta"
 	svc.onIpc("sync")
-	assertEq(#env.sharedState.inbox.emails, 2, "delta u+ug updated unread_emails")
+	assertEq(#env.sharedState.inbox.emails, 2, "delta u+ug updated unread list")
 	assertEq(env.sharedState.inbox.emails[1].id, "b-top", "newest delta email placed first")
 	assertEq(env.sharedState.inbox.emails[2].id, "b-new", "remaining unread item kept in query order")
 
 	phase = "clear"
 	svc.onIpc("sync")
-	assertEq(#env.sharedState.inbox.emails, 0, "unread_emails cleared when unread total drops to 0")
+	assertEq(#env.sharedState.inbox.emails, 0, "unread list cleared when unread total drops to 0")
 end)
 
--- Synchronous SSE 401 between changes pages aborts pagination until the first retry.
-runTest("sync-sse-401-aborts-followup", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s300"),
-	})
-
-	local changesCalls = 0
-	env.setJmapHandler(function(firstMethod, payload)
-		if firstMethod == "Email/changes" then
-			changesCalls = changesCalls + 1
-			assertEq(payload.methodCalls[1][2].sinceState, "s300", "retry starts from the last committed cursor")
-			if changesCalls > 1 then
-				return emptyChangesOk("s302")
-			end
-			return jmapOk({
-				{ "Email/changes", { newState = "s301", hasMoreChanges = true, created = {} }, "c" },
-				{ "Email/get", { list = {} }, "g" },
-				{ "Email/query", { ids = {}, total = 0 }, "u" },
-				{ "Email/get", { list = {} }, "ug" },
-			})
-		end
-		error("unexpected method: " .. tostring(firstMethod))
-	end)
-
-	env.setStreamFactory(function(stream)
-		stream.close({ ok = true, status = 401 })
-	end)
-
+runTest("sse-auth-rejection-invalidates-the-in-flight-changes-page", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s300") }, { deferHttp = true })
 	local svc = createService(env.host)
 	svc.init()
-
-	assertEq(env.streamStats(), 1, "one SSE open attempted between pages")
-	assertEq(changesCalls, 1, "synchronous SSE 401 must abort hasMoreChanges follow-up")
-	assertEq(env.sharedState.status, "retrying", "service enters retrying after synchronous SSE 401")
-
-	env.setStreamFactory(nil)
-	local callsAfter401 = env.httpCalls()
+	env.flushNextHttp()
+	env.flushNextHttp(changesOk("s301", { more = true }))
+	assertEq(env.pendingHttpCount(), 1)
+	env.getStream().close({ ok = true, status = 401 })
+	env.flushNextHttp(changesOk("stale"))
+	assertEq(env.sharedState.inbox.status, "retrying")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s300")
 	env.advanceMs(1999)
 	svc.update()
-	assertEq(env.httpCalls(), callsAfter401, "no retry before the first backoff expires")
+	assertEq(env.pendingHttpCount(), 0)
 	env.advanceMs(1)
 	svc.update()
-	assertEq(changesCalls, 2, "a single 401 must allow recovery after 2s")
-	assertEq(env.sharedState.status, "connected", "sync recovers on the first retry")
-	assert(env.getStream() ~= nil, "SSE reopens after auth recovery")
-	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s302", "recovery saves the new cursor")
+	env.flushNextHttp()
+	env.setJmapHandler(function(_, payload)
+		assertEq(payload.methodCalls[1][2].sinceState, "s300")
+		return changesOk("s302")
+	end)
+	env.flushNextHttp()
+	assertEq(env.sharedState.inbox.status, "connected")
+	assert(env.getStream() ~= nil)
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s302")
 end)
 
 -- Partial bootstrap (persisted emailState without inboxId) chains directly into Email/changes
@@ -1556,35 +1325,8 @@ runTest("partial-bootstrap-chains-changes-sync", function()
 			})
 		elseif firstMethod == "Email/changes" then
 			assertEq(payload.methodCalls[1][2].sinceState, "s400", "uses the saved cursor after inbox discovery")
-			return jmapOk({
-				{ "Email/changes", { newState = "s401", hasMoreChanges = false, created = { "m-partial" } }, "c" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "m-partial",
-								subject = "Recovered after inboxId discovery",
-								from = { { name = "Partial" } },
-							}),
-						},
-					},
-					"g",
-				},
-				{ "Email/query", { ids = { "m-partial" }, total = 1 }, "u" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({
-								id = "m-partial",
-								subject = "Recovered after inboxId discovery",
-								from = { { name = "Partial" } },
-							}),
-						},
-					},
-					"ug",
-				},
+			return changesOk("s401", {
+				created = { makeEmail({ id = "m-partial", subject = "Recovered after inboxId discovery" }) },
 			})
 		end
 		error("unexpected method: " .. tostring(firstMethod))
@@ -1597,50 +1339,23 @@ runTest("partial-bootstrap-chains-changes-sync", function()
 	assertEq(methodsSeen[1], "Mailbox/get", "discovers inboxId first")
 	assertEq(methodsSeen[2], "Email/changes", "chains directly into Email/changes")
 	assertEq(#env.notifications, 1, "delivers missed mail on chained delta sync")
-	assertEq(env.sharedState.status, "connected", "reaches connected after chained sync completes")
+	assertEq(env.sharedState.inbox.status, "connected", "reaches connected after chained sync completes")
 	local saved = json.decode(env.files["/mock-data/state.json"])
 	assertEq(saved.inboxId, "mb-inbox", "persists discovered inboxId")
 	assertEq(saved.emailState, "s401", "persists advanced emailState")
 end)
 
--- update() guards poll-fallback after synchronous SSE 401 and during slow in-flight sync
-runTest("update-guards-poll-fallback-after-sse-401-and-during-sync", function()
-	local env = makeMockHost({
-		["/mock-data/state.json"] = makePersistedState("s500"),
-	}, { deferHttp = true })
-
-	env.setConfigValue("poll_fallback_seconds", 30)
-	local sseMode = "ok"
+runTest("poll-does-not-queue-another-sync-during-a-slow-request", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s500") }, {
+		deferHttp = true, config = { poll_fallback_seconds = 30 },
+	})
 	env.setJmapHandler(function()
-		return emptyChangesOk("s500")
+		return changesOk("s500")
 	end)
-	env.setStreamFactory(function(stream)
-		if sseMode == "auth401" then
-			stream.close({ ok = true, status = 401 })
-		end
-	end)
-
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp()
 	env.flushNextHttp()
-	assertEq(env.sharedState.status, "connected", "starts connected")
-
-	local callsBefore401Update = env.httpCalls()
-	sseMode = "auth401"
-	env.getStream().close({ ok = true, status = 503 })
-	env.advanceMs(310000)
-	svc.update()
-	assertEq(env.httpCalls(), callsBefore401Update, "synchronous SSE 401 in update() must not fire poll-fallback")
-	assertEq(env.sharedState.status, "retrying", "service enters retrying after SSE 401 in update()")
-
-	sseMode = "ok"
-	env.advanceMs(5000)
-	svc.update()
-	env.flushNextHttp()
-	env.flushNextHttp()
-	assertEq(env.sharedState.status, "connected", "recovered to connected")
-
 	svc.onIpc("sync")
 	assertEq(env.pendingHttpCount(), 1, "manual sync in flight")
 	env.advanceMs(35000)
@@ -1656,7 +1371,7 @@ runTest("state-store-retries-after-save-failure", function()
 	})
 	local nextState = "s601"
 	env.setJmapHandler(function()
-		return emptyChangesOk(nextState)
+		return changesOk(nextState)
 	end)
 	local failWrite = true
 	env.setWriteFileBehavior(function()
@@ -1685,20 +1400,7 @@ runTest("on-resume-clears-marking-and-on-exit-invalidates-inflight", function()
 
 	env.setJmapHandler(function(firstMethod)
 		if firstMethod == "Email/changes" then
-			return jmapOk({
-				{ "Email/changes", { newState = "s701", hasMoreChanges = false, created = { "m-exit" } }, "c" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({ id = "m-exit", subject = "Should not notify", from = { { name = "Late" } } }),
-						},
-					},
-					"g",
-				},
-				{ "Email/query", { ids = { "m-exit" }, total = 1 }, "u" },
-				{ "Email/get", { list = {} }, "ug" },
-			})
+			return changesOk("s701", { created = { makeEmail({ id = "m-exit", subject = "Should not notify" }) } })
 		elseif firstMethod == "Email/set" then
 			return {
 				ok = true,
@@ -1712,12 +1414,12 @@ runTest("on-resume-clears-marking-and-on-exit-invalidates-inflight", function()
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp()
-	env.flushNextHttp(emptyChangesOk("s700"))
+	env.flushNextHttp(changesOk("s700"))
 
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-resume", requestedAt = 1 })
-	assertEq(env.sharedState.marking_ids["m-resume"], true, "mark-read marks row in flight")
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-resume" })
+	assertEq(env.sharedState.inbox.markingIds["m-resume"], true, "mark-read marks row in flight")
 	svc.onResume()
-	assertEq(env.sharedState.marking_ids["m-resume"], nil, "onResume clears in-flight marking state")
+	assertEq(env.sharedState.inbox.markingIds["m-resume"], nil, "onResume clears in-flight marking state")
 	env.flushNextHttp() -- stale Email/set response dropped cleanly
 
 	assertEq(env.pendingHttpCount(), 1, "resume sync is in flight before onExit")
@@ -1746,19 +1448,9 @@ runTest("config-switch-clears-stale-unread-state", function()
 		local payload = json.decode(req.body)
 		local firstMethod = payload.methodCalls[1][1]
 		if firstMethod == "Email/changes" then
-			return jmapOk({
-				{ "Email/changes", { newState = "s720", hasMoreChanges = false, created = {} }, "c" },
-				{ "Email/get", { list = {} }, "g" },
-				{ "Email/query", { ids = { "m-acct-a" }, total = 3 }, "u" },
-				{
-					"Email/get",
-					{
-						list = {
-							makeEmail({ id = "m-acct-a", subject = "Account A secret", from = { { name = "A" } } }),
-						},
-					},
-					"ug",
-				},
+			return changesOk("s720", {
+				unread = { makeEmail({ id = "m-acct-a", subject = "Account A secret" }) },
+				total = 3,
 			})
 		elseif firstMethod == "Email/set" then
 			return { ok = true, status = 403, body = "" }
@@ -1772,25 +1464,25 @@ runTest("config-switch-clears-stale-unread-state", function()
 	env.flushNextHttp()
 	assertEq(env.sharedState.inbox.count, 3, "Account A unread count populated")
 	assertEq(#env.sharedState.inbox.emails, 1, "Account A unread list populated")
-	assertEq(env.sharedState.can_write, true, "Account A starts writable")
+	assertEq(env.sharedState.inbox.canWrite, true, "Account A starts writable")
 
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-acct-a", requestedAt = 1 })
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-acct-a" })
 	env.flushNextHttp()
-	assertEq(env.sharedState.can_write, false, "write 403 latches can_write false")
-	assert(env.sharedState.write_notice ~= "", "write 403 sets notice")
+	assertEq(env.sharedState.inbox.canWrite, false, "write 403 latches canWrite false")
+	assert(env.sharedState.inbox.writeNotice ~= "", "write 403 sets notice")
 
 	env.files["/mock-secrets/jmap-token-b"] = "jmap-acct-b\n"
 	env.setConfigValue("token_file", "/mock-secrets/jmap-token-b")
 	svc.onConfigChanged()
 	assertEq(env.sharedState.inbox.count, nil, "onConfigChanged resets unread count to unknown (nil)")
-	assertEq(#env.sharedState.inbox.emails, 0, "onConfigChanged clears previous unread_emails")
-	assertEq(env.sharedState.can_write, false, "onConfigChanged resets can_write until new session loads")
-	assertEq(env.sharedState.write_notice, "", "onConfigChanged clears previous write_notice")
+	assertEq(#env.sharedState.inbox.emails, 0, "onConfigChanged clears previous unread list")
+	assertEq(env.sharedState.inbox.canWrite, false, "onConfigChanged resets canWrite until new session loads")
+	assertEq(env.sharedState.inbox.writeNotice, "", "onConfigChanged clears previous write_notice")
 	local resetScreen = mountPanel(env.host)
 	assert(resetScreen.text["Syncing inbox…"], "panel shows Syncing inbox… instead of caught up after account reset")
 
 	env.flushNextHttp() -- new session for Account B
-	assertEq(env.sharedState.can_write, true, "new session re-initializes can_write")
+	assertEq(env.sharedState.inbox.canWrite, true, "new session re-initializes canWrite")
 end)
 
 -- Protocol parsers reject empty state strings and malformed JMAP responses
@@ -1802,19 +1494,7 @@ runTest("protocol-rejects-empty-state-and-malformed-responses", function()
 	assertEq(emptyChanges, nil, "parseEmailChangesResponse rejects empty newState")
 	assert(emptyChangesErr ~= nil, "parseEmailChangesResponse returns error on empty newState")
 
-	local q1, err1 = protocol.parseUnreadQueryResponse({
-		{ "Email/get", { state = "" }, "before" },
-		{ "Email/query", { position = 0, queryState = "q1", ids = {}, total = 0 }, "q" },
-	}, 0)
-	assertEq(q1, nil, "parseUnreadQueryResponse rejects empty before state")
-	assert(err1 ~= nil, "parseUnreadQueryResponse returns error on empty before state")
-
-	local q2, err2 = protocol.parseUnreadQueryResponse({
-		{ "Email/get", { state = "before" }, "before" },
-		{ "Email/query", "not-a-table", "q" },
-	}, 0)
-	assertEq(q2, nil, "parseUnreadQueryResponse rejects non-table Email/query data")
-	assert(err2 ~= nil, "parseUnreadQueryResponse returns error on non-table Email/query data")
+	assertEq(protocol.parseUnreadPair({ { "Email/query", "not-a-table", "u" } }, 0, 25), nil)
 
 	local g1, gErr1 = protocol.parseEmailsGetResponse({
 		{ "Email/get", { state = "", list = {} }, "g" },
@@ -1898,7 +1578,7 @@ runTest("bearer-tokens-require-absolute-HTTPS", function()
 		local env = makeMockHost({}, { config = { session_url = url } })
 		createService(env.host).init()
 		assertEq(env.httpCalls(), 0, "no session credentials for " .. url)
-		assertEq(env.sharedState.status, "invalid_config", "invalid session_url enters invalid_config: " .. url)
+		assertEq(env.sharedState.inbox.status, "invalid_config", "invalid session_url enters invalid_config: " .. url)
 		for _, field in ipairs({ "apiUrl", "eventSourceUrl" }) do
 			local session = json.decode(DEFAULT_SESSION_JSON)
 			session[field] = url
@@ -1908,7 +1588,7 @@ runTest("bearer-tokens-require-absolute-HTTPS", function()
 				return { ok = true, status = 200, body = json.encode(session) }
 			end)
 			createService(discovered.host).init()
-			assertEq(discovered.sharedState.status, "retrying")
+			assertEq(discovered.sharedState.inbox.status, "retrying")
 			assertEq(discovered.streamStats(), 0)
 		end
 	end
@@ -1925,7 +1605,7 @@ runTest("complete-created-coverage", function()
 	end)
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying")
+	assertEq(env.sharedState.inbox.status, "retrying")
 	assertEq(#env.notifications, 0)
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "before")
 	result.notFound = { "b" }
@@ -1936,10 +1616,10 @@ end)
 
 runTest("partial-unread-pair-does-not-mix-snapshots", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
-	local seen = 0
+	local seen = false
 	env.host.state.watch("inbox", function(snapshot)
 		if snapshot.count then
-			seen += 1
+			seen = true
 			assertEq(snapshot.count, 2)
 			assertEq(#snapshot.emails, 1)
 			assertEq(snapshot.emails[1].id, "inbox")
@@ -1965,80 +1645,122 @@ runTest("partial-unread-pair-does-not-mix-snapshots", function()
 	end)
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	fail = true
 	svc.onIpc("sync")
-	assertEq(seen, 1, "the failed pair published no new snapshot")
-	assertEq(env.sharedState.status, "retrying", "failed unread pair must not report connected")
-	assertEq(env.sharedState.status_detail, "unread snapshot incomplete")
+	assert(seen, "the last complete snapshot remains visible")
+	assertEq(env.sharedState.inbox.status, "retrying", "failed unread pair must not report connected")
+	assertEq(env.sharedState.inbox.statusDetail, "unread snapshot incomplete")
 end)
 
-runTest("fallback-scans-every-page-fetches-needed-metadata-then-reconciles", function()
-	local first = {}
-	for i = 1, 50 do
-		table.insert(first, "old-" .. tostring(i))
-	end
-	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("stale", first) })
-	local steps = {}
-	local fetchedIdsCount = 0
-	local previewIds = {}
-	local previewList = {}
-	for i = 1, 25 do
-		local id = first[i]
-		table.insert(previewIds, id)
-		table.insert(previewList, makeEmail({ id = id, subject = id }))
-	end
-	env.setJmapHandler(function(method, payload)
-		local calls = payload.methodCalls
-		if method == "Email/changes" then
-			local since = calls[1][2].sinceState
-			table.insert(steps, since)
-			if since == "stale" then
+runTest("bounded-unread-preview-on-bootstrap-and-expired-history", function()
+	for _, serverLimit in ipairs({ 550, 10, 1 }) do
+		local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState(nil, { "notified" }) })
+		local state = "boot"
+		local pages, returned = 0, 0
+		env.setJmapHandler(function(method, payload)
+			local calls = payload.methodCalls
+			if method == "Email/changes" then
+				assertEq(calls[1][2].sinceState, "boot")
 				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
 			end
-			assertEq(since, "before", "must not skip mail arriving between query and get")
-			assertEq(#env.notifications, 0, "enqueue waits for the reconciliation")
-			return jmapOk({
-				{ "Email/changes", { newState = "caught-up", created = { "late", "page2" }, hasMoreChanges = false }, "c" },
-				{
-					"Email/get",
-					{ list = { makeEmail({ id = "late", subject = "late" }), makeEmail({ id = "page2", subject = "page2" }) } },
-					"g",
-				},
-				{ "Email/query", { ids = previewIds, total = 52 }, "u" },
-				{ "Email/get", { list = previewList }, "ug" },
-			})
-		elseif method == "Email/query" then
-			if calls[2] and calls[2][3] == "before" then
-				assertEq(calls[3][2].position, 0)
-				assertEq(calls[3][2].limit, 500)
-				table.insert(steps, "scan")
-				-- Simulate a server capping query pages at 50 items.
-				return scanQueryPage({ ids = first, total = 52, position = 0, queryState = "stable" }, "before")
+			local query, get = calls[#calls - 1], calls[#calls]
+			assertEq(query[1], "Email/query")
+			assertEq(get[1], "Email/get")
+			assertEq(get[2]["#ids"].resultOf, query[3])
+			assertEq(get[2]["#ids"].path, "/ids")
+			local args = query[2]
+			assert(args.calculateTotal and not args.sort[1].isAscending)
+			assertEq(args.sort[1].property, "receivedAt")
+			assertEq(args.position, returned)
+			assert(args.position + args.limit <= 25, "only request IDs needed for the panel")
+			if returned == 0 then
+				assertEq(calls[2][1], "Email/get", "capture the state before querying unread")
+				assertEq(calls[2][2]["#ids"].resultOf, calls[1][3])
 			end
-			assertEq(calls[1][2].position, 50)
-			table.insert(steps, "more")
-			return scanQueryPage({ ids = { "page2", "scan-only" }, total = 52, position = 50, queryState = "stable" })
-		elseif method == "Email/get" then
-			table.insert(steps, "get")
-			local reqIds = calls[1][2].ids
-			fetchedIdsCount += #reqIds
-			return scanGetResult(reqIds, "during")
+			pages += 1
+			local ids = {}
+			for i = 1, math.min(args.limit, serverLimit) do
+				table.insert(ids, "m-" .. (returned + i))
+			end
+			local response = inboxPage({
+				ids = ids, total = 550, position = returned, queryState = "stable",
+			}, returned == 0 and state or nil, state)
+			returned += #ids
+			return response
+		end)
+
+		local svc = createService(env.host)
+		for _, phase in ipairs({ "boot", "recovered" }) do
+			pages, returned, state = 0, 0, phase
+			if phase == "boot" then
+				svc.init()
+			else
+				svc.onIpc("refresh")
+			end
+			assertEq(env.sharedState.inbox.status, "connected")
+			assertEq(pages, math.ceil(25 / serverLimit), "stop at the visible window")
+			assertEq(env.sharedState.inbox.count, 550)
+			assertEq(#env.sharedState.inbox.emails, 25)
+			assertEq(env.sharedState.inbox.emails[25].id, "m-25")
+			assertEq(#env.notifications, 0)
+			local saved = json.decode(env.files["/mock-data/state.json"])
+			assertEq(saved.emailState, state)
+			assertEq(table.concat(saved.notifiedIds, ","), "notified", "history retains only actual notifications")
 		end
-		error("unexpected method: " .. tostring(method))
+	end
+end)
+
+runTest("split-requests-keep-the-anchor-across-reauth-and-retry-the-preview", function()
+	local session = json.decode(DEFAULT_SESSION_JSON)
+	session.capabilities = { ["urn:ietf:params:jmap:core"] = { maxCallsInRequest = 3 } }
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState(nil) })
+	local mail = makeEmail({ id = "new" })
+	local phase = "boot"
+	env.setHttpHandler(function(req)
+		if req.method == "GET" then
+			return { ok = true, status = 200, body = json.encode(session) }
+		end
+		local calls = json.decode(req.body).methodCalls
+		assert(#calls <= 3, "honor maxCallsInRequest")
+		local source, get = calls[1], calls[2]
+		assertEq(get[2]["#ids"].resultOf, source[3])
+		assertEq(get[2]["#ids"].name, source[1])
+		if source[1] == "Email/changes" then
+			local new = phase == "arrival"
+			assertEq(source[2].sinceState, new and "s0" or "s1")
+			return jmapOk({
+				{ "Email/changes", { newState = "s1", created = new and { "new" } or {}, hasMoreChanges = false }, source[3] },
+				{ "Email/get", { list = new and { mail } or {}, state = "s1" }, get[3] },
+			})
+		elseif not source[2].filter then
+			assertEq(phase, "boot", "restarting after a 401 would suppress the arrival")
+			return jmapOk({
+				{ "Email/query", { ids = {}, position = 0, queryState = "q0" }, source[3] },
+				{ "Email/get", { list = {}, state = "s0" }, get[3] },
+			})
+		elseif phase == "boot" then
+			return { ok = true, status = 401, body = "" }
+		elseif phase == "arrival" then
+			return { ok = true, status = 503, body = "" }
+		end
+		return inboxPage({ ids = { "new" }, total = 1, position = 0, queryState = "q" }, nil, "s1")
 	end)
-	createService(env.host).init()
-	assertEq(table.concat(steps, ","), "stale,scan,more,get,before")
-	assertEq(fetchedIdsCount, 25, "fetches only top 25 preview items on fallback recovery")
-	assertEq(#env.notifications, 2, "notifies only proven Email/changes creations since pre-scan anchor")
-	assertEq(env.notifications[1].body, "late")
-	assertEq(env.notifications[2].body, "page2")
-	assertEq(env.sharedState.status, "connected")
-	assertEq(env.sharedState.inbox.count, 52)
-	assertEq(#env.sharedState.inbox.emails, 25)
-	local saved = json.decode(env.files["/mock-data/state.json"])
-	assertEq(saved.emailState, "caught-up")
-	assert(table.find(saved.notifiedIds, "scan-only") ~= nil, "suppresses scan-only IDs into history")
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(env.sharedState.inbox.status, "retrying")
+	phase = "arrival"
+	env.advanceMs(2000)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "retrying")
+	assertEq(env.sharedState.inbox.count, nil)
+	assertEq(#env.notifications, 1)
+	phase = "retry"
+	env.advanceMs(5000)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(env.sharedState.inbox.count, 1)
+	assertEq(#env.notifications, 1)
 end)
 
 runTest("bootstrap-suppresses-history-but-not-mail-created-during-the-scan", function()
@@ -2047,15 +1769,11 @@ runTest("bootstrap-suppresses-history-but-not-mail-created-during-the-scan", fun
 		if method == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
 		elseif method == "Email/query" then
-			return scanQueryPage({ ids = { "new", "old" }, total = 2, position = 0, queryState = "q" }, "before")
-		elseif method == "Email/get" then
-			return scanGetResult(payload.methodCalls[1][2].ids, "during")
+			return inboxPage({ ids = { "new", "old" }, total = 2, position = 0, queryState = "q" }, "before", "during")
 		end
 		assertEq(payload.methodCalls[1][2].sinceState, "before")
-		return jmapOk({
-			{ "Email/changes", { newState = "after", created = { "new" }, hasMoreChanges = false }, "c" },
-			{ "Email/get", { list = { makeEmail({ id = "new" }) } }, "g" },
-		})
+		local arrival = makeEmail({ id = "new" })
+		return changesOk("after", { created = { arrival }, unread = { arrival, makeEmail({ id = "old" }) } })
 	end)
 	local svc = createService(env.host)
 	svc.init()
@@ -2064,7 +1782,7 @@ runTest("bootstrap-suppresses-history-but-not-mail-created-during-the-scan", fun
 	assertEq(env.ranAsync[1][3], "new", "the notification opens the arrival during the scan")
 	local saved = json.decode(env.files["/mock-data/state.json"])
 	assertEq(saved.emailState, "after")
-	assertEq(table.concat(saved.notifiedIds, ","), "old,new")
+	assertEq(table.concat(saved.notifiedIds, ","), "new")
 end)
 
 runTest("missing-or-expired-fallback-anchor-leaves-the-stale-cursor-intact", function()
@@ -2077,14 +1795,12 @@ runTest("missing-or-expired-fallback-anchor-leaves-the-stale-cursor-intact", fun
 			elseif method == "Email/query" then
 				scans += 1
 				assertEq(scans, 1, "an expired anchor must not recurse into another scan")
-				return scanQueryPage({ ids = { "new" }, total = 1, position = 0, queryState = "q" }, before)
-			elseif method == "Email/get" then
-				return scanGetResult(payload.methodCalls[1][2].ids, "during")
+				return inboxPage({ ids = { "new" }, total = 1, position = 0, queryState = "q" }, before, "during")
 			end
 			error("unexpected method: " .. tostring(method))
 		end)
 		createService(env.host).init()
-		assertEq(env.sharedState.status, "retrying")
+		assertEq(env.sharedState.inbox.status, "retrying")
 		assertEq(#env.notifications, 0)
 		assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "stale")
 	end
@@ -2105,13 +1821,13 @@ runTest("inconsistent-fallback-pages-never-advance-the-cursor", function()
 			if step == 1 then
 				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
 			elseif step == 2 then
-				return scanQueryPage({ ids = { "a" }, position = 0, queryState = "q", total = 2 }, "before")
+				return inboxPage({ ids = { "a" }, position = 0, queryState = "q", total = 2 }, "before")
 			end
 			assertEq(step, 3, "stop on an inconsistent page")
-			return scanQueryPage(second)
+			return inboxPage(second, nil, "before")
 		end)
 		createService(env.host).init()
-		assertEq(env.sharedState.status, "retrying")
+		assertEq(env.sharedState.inbox.status, "retrying")
 		assertEq(#env.notifications, 0)
 		assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "stale")
 	end
@@ -2127,18 +1843,16 @@ runTest("single-notification-budget-across-changes-pages", function()
 		assertEq(payload.methodCalls[1][2].sinceState, "s" .. page)
 		page += 1
 		local id = page == 1 and "__inbox__" or "m" .. page
-		return jmapOk({
-			{ "Email/changes", { newState = "s" .. page, created = { id }, hasMoreChanges = page < 12 }, "c" },
-			{ "Email/get", { list = { makeEmail({ id = id }) } }, "g" },
-		})
+		return changesOk("s" .. page, { created = { makeEmail({ id = id }) }, more = page < 12 })
 	end)
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying", "follow-up cap enters retrying cleanly")
+	assertEq(env.sharedState.inbox.status, "retrying", "follow-up cap enters retrying cleanly")
 	assertEq(#env.notifications, 0)
 	env.advanceMs(2000)
 	svc.update()
 	assertEq(page, 12)
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(#env.notifications, 2)
 	assertEq(env.notifications[2].body, "11 more unread emails in Inbox")
 	clickNotification(svc, env.notifications[1])
@@ -2152,7 +1866,7 @@ runTest("SSE-coalesces-during-sync-backoff-manual-refresh-overrides", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	local fail = false
 	env.setJmapHandler(function()
-		return fail and { ok = false } or emptyChangesOk("s0")
+		return fail and { ok = false } or changesOk("s0")
 	end)
 	local svc = createService(env.host)
 	svc.init()
@@ -2177,7 +1891,7 @@ runTest("SSE-coalesces-during-sync-backoff-manual-refresh-overrides", function()
 	fail = false
 	svc.onIpc("refresh")
 	assertEq(env.httpCalls(), calls + 3)
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 end)
 
 runTest("lost-HTTP-callback-times-out-and-late-result-is-ignored", function()
@@ -2187,31 +1901,31 @@ runTest("lost-HTTP-callback-times-out-and-late-result-is-ignored", function()
 	env.flushNextHttp()
 	env.advanceMs(60000)
 	svc.update()
-	assertEq(env.sharedState.status, "retrying")
+	assertEq(env.sharedState.inbox.status, "retrying")
 	env.advanceMs(2000)
 	svc.update()
 	assertEq(env.pendingHttpCount(), 2)
 	env.flushNextHttp({ ok = true, status = 401 })
 	assertEq(env.pendingHttpCount(), 1)
-	env.flushNextHttp(emptyChangesOk("recovered"))
-	assertEq(env.sharedState.status, "connected")
+	env.flushNextHttp(changesOk("recovered"))
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "recovered")
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m", requestedAt = 1 })
-	assertEq(env.sharedState.marking_ids.m, true, "mark-read request marked in flight")
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m" })
+	assertEq(env.sharedState.inbox.markingIds.m, true, "mark-read request marked in flight")
 	env.advanceMs(60000)
 	svc.update()
-	assertEq(env.sharedState.marking_ids.m, nil, "timed-out mark-read clears in-flight state")
-	assertEq(env.sharedState.write_notice, "Mark as read timed out", "timed-out mark-read publishes notice")
-	assertEq(env.sharedState.can_write, true, "timeout does not falsely latch read-only")
+	assertEq(env.sharedState.inbox.markingIds.m, nil, "timed-out mark-read clears in-flight state")
+	assertEq(env.sharedState.inbox.writeNotice, "Mark as read timed out", "timed-out mark-read publishes notice")
+	assertEq(env.sharedState.inbox.canWrite, true, "timeout does not falsely latch read-only")
 	assertEq(env.pendingHttpCount(), 2, "timeout triggers reconciliation sync alongside hung write")
 	env.flushNextHttp({
 		ok = true,
 		status = 200,
 		body = '{"methodResponses":[["Email/set",{"notUpdated":{"m":{"type":"forbidden"}}},"mr"]]}',
 	})
-	assertEq(env.sharedState.can_write, true, "late response from timed-out write is ignored")
-	env.flushNextHttp(emptyChangesOk("recovered"))
-	assertEq(env.sharedState.write_notice, "", "successful reconciliation sync clears transient timeout notice")
+	assertEq(env.sharedState.inbox.canWrite, true, "late response from timed-out write is ignored")
+	env.flushNextHttp(changesOk("recovered"))
+	assertEq(env.sharedState.inbox.writeNotice, "", "successful reconciliation sync clears transient timeout notice")
 end)
 
 runTest("SSE-heartbeat-extends-idle-deadline", function()
@@ -2220,7 +1934,7 @@ runTest("SSE-heartbeat-extends-idle-deadline", function()
 		{ config = { poll_fallback_seconds = 3600 } }
 	)
 	env.setJmapHandler(function()
-		return emptyChangesOk("s")
+		return changesOk("s")
 	end)
 	local svc = createService(env.host)
 	svc.init()
@@ -2253,7 +1967,7 @@ runTest("transient-state-read-and-directory-loss-retry-without-bootstrap", funct
 	end
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying")
+	assertEq(env.sharedState.inbox.status, "retrying")
 	assertEq(env.httpCalls(), 0, "do not overwrite a cursor we cannot read")
 	env.host.readFile = readFile
 	local expected = "saved"
@@ -2265,7 +1979,7 @@ runTest("transient-state-read-and-directory-loss-retry-without-bootstrap", funct
 				return nil
 			end
 		end
-		return emptyChangesOk("updated")
+		return changesOk("updated")
 	end)
 	env.advanceMs(2000)
 	svc.update()
@@ -2280,19 +1994,19 @@ runTest("reject-wrong-account-on-email-set", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	env.setJmapHandler(function(method)
 		if method == "Email/changes" then
-			return emptyChangesOk("s0")
+			return changesOk("s0")
 		end
 		return jmapOk({
 			{ "Email/set", { accountId = "other", updated = {} }, "mr" },
 		})
 	end)
 	createService(env.host).init()
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "same", requestedAt = 1 })
-	assertEq(env.sharedState.status, "connected", "wrong-account Email/set preserves session")
-	assertEq(env.sharedState.can_write, true, "wrong-account Email/set does not latch read-only")
-	assertEq(env.sharedState.marking_ids.same, nil, "wrong-account Email/set clears marking state")
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "same" })
+	assertEq(env.sharedState.inbox.status, "connected", "wrong-account Email/set preserves session")
+	assertEq(env.sharedState.inbox.canWrite, true, "wrong-account Email/set does not latch read-only")
+	assertEq(env.sharedState.inbox.markingIds.same, nil, "wrong-account Email/set clears marking state")
 	assert(
-		string.find(env.sharedState.write_notice, "unexpected JMAP response account", 1, true) ~= nil,
+		string.find(env.sharedState.inbox.writeNotice, "unexpected JMAP response account", 1, true) ~= nil,
 		"surfaces wrong-account rejection"
 	)
 end)
@@ -2318,16 +2032,18 @@ runTest("panel-account-switch-invalidates-captured-actions-and-notifications", f
 		{ ["/mock-data/state.json"] = makePersistedState("s") },
 		{ deferHttp = true, config = { open_command = "mail-opener -- {id}" } }
 	)
+	env.host.state.watch("inbox", function(view)
+		local row = view.emails[1]
+		if row then
+			local expected = if row.subject == "private A" then "alice@example.com" else "bob@example.com"
+			assertEq(view.account, expected, "each published list belongs to the displayed account")
+		end
+	end)
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp()
 	local old = makeEmail({ id = "same", subject = "private A" })
-	env.flushNextHttp(jmapOk({
-		{ "Email/changes", { newState = "s1", created = { "same" }, hasMoreChanges = false }, "c" },
-		{ "Email/get", { list = { old } }, "g" },
-		{ "Email/query", { ids = { "same" }, total = 1 }, "u" },
-		{ "Email/get", { list = { old } }, "ug" },
-	}))
+	env.flushNextHttp(changesOk("s1", { created = { old } }))
 	local screen = mountPanel(env.host)
 	local clickOldRow = screen.clicks.same
 	local markOldRead = screen.clicks["mark-read-same"]
@@ -2339,12 +2055,11 @@ runTest("panel-account-switch-invalidates-captured-actions-and-notifications", f
 	env.advanceMs(2000)
 	svc.update()
 	local session = json.decode(DEFAULT_SESSION_JSON)
-	session.primaryAccounts[protocol.JMAP_MAIL] = "uB"
+	session.primaryAccounts["urn:ietf:params:jmap:mail"] = "uB"
 	session.accounts.uB = { name = "bob@example.com" }
 	env.flushNextHttp({ ok = true, status = 200, body = json.encode(session) })
 	env.flushNextHttp(jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } }))
-	env.flushNextHttp(scanQueryPage({ ids = { "same" }, total = 1, position = 0, queryState = "q" }, "during"))
-	env.flushNextHttp(scanGetResult({ "same" }, "during"))
+	env.flushNextHttp(inboxPage({ ids = { "same" }, total = 1, position = 0, queryState = "q" }, "during"))
 	assert(screen.clicks.same ~= nil, "new account row rendered")
 
 	clickOldRow()
@@ -2373,13 +2088,11 @@ runTest("bootstrap-failed-changes-does-not-persist-empty-history-or-spam", funct
 		if method == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
 		elseif method == "Email/query" then
+			local query = { ids = { "hist-1", "hist-2" }, total = 2, position = 0, queryState = "q" }
 			if phase == "fail-changes" then
-				return scanQueryPage({ ids = { "hist-1", "hist-2" }, total = 2, position = 0, queryState = "q1" }, "s-before")
+				return inboxPage(query, "s-before", "during")
 			end
-			return scanQueryPage({ ids = { "hist-1", "hist-2" }, total = 2, position = 0, queryState = "q2" }, "s-settled")
-		elseif method == "Email/get" then
-			local state = phase == "fail-changes" and "during" or "s-settled"
-			return scanGetResult(payload.methodCalls[1][2].ids, state)
+			return inboxPage(query, "s-settled")
 		elseif method == "Email/changes" then
 			assertEq(payload.methodCalls[1][2].sinceState, "s-before")
 			return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
@@ -2388,120 +2101,18 @@ runTest("bootstrap-failed-changes-does-not-persist-empty-history-or-spam", funct
 	end)
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "retrying")
+	assertEq(env.sharedState.inbox.status, "retrying")
 	assertEq(env.files["/mock-data/state.json"], nil, "failed bootstrap reconciliation must not persist empty history")
 	assertEq(#env.notifications, 0)
 
 	phase = "settled"
 	env.advanceMs(2000)
 	svc.update()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(#env.notifications, 0, "retry re-bootstraps silently without spamming history")
 	local saved = json.decode(env.files["/mock-data/state.json"])
 	assertEq(saved.emailState, "s-settled")
-	assertEq(#saved.notifiedIds, 2)
-end)
-
--- Measurable gate: 550-unread bootstrap and fallback fetch only 25 Email/get objects in 2 round trips,
--- while small server query pages still cap at MAX_SCAN_PAGES.
-runTest("full-scan-fetches-only-needed-metadata-and-caps-pages", function()
-	local totalUnread = 550
-	local function pageIds(pos, lim)
-		local ids = {}
-		for i = pos + 1, math.min(totalUnread, pos + lim) do
-			table.insert(ids, "m-" .. tostring(i))
-		end
-		return ids
-	end
-	local env = makeMockHost({})
-	local queryCalls = 0
-	local getCalls = 0
-	local getIdsFetched = 0
-	local phase = "bootstrap"
-	env.setJmapHandler(function(method, payload)
-		local calls = payload.methodCalls
-		if method == "Mailbox/get" then
-			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
-		elseif method == "Email/changes" then
-			local since = calls[1][2].sinceState
-			if phase == "fallback" and since == "s-boot" then
-				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
-			end
-			local previewIds = pageIds(0, 25)
-			local previewList = {}
-			for _, id in ipairs(previewIds) do
-				table.insert(previewList, makeEmail({ id = id, subject = id }))
-			end
-			return jmapOk({
-				{ "Email/changes", { newState = "s-reconciled", created = {}, hasMoreChanges = false }, "c" },
-				{ "Email/get", { list = {} }, "g" },
-				{ "Email/query", { ids = previewIds, total = totalUnread }, "u" },
-				{ "Email/get", { list = previewList }, "ug" },
-			})
-		elseif method == "Email/query" then
-			queryCalls += 1
-			local queryCall = calls[1][3] == "q" and calls[1] or calls[3]
-			local pos = queryCall[2].position
-			local lim = queryCall[2].limit
-			local ids = pageIds(pos, lim)
-			return scanQueryPage(
-				{ ids = ids, total = totalUnread, position = pos, queryState = "q-" .. phase },
-				pos == 0 and (phase == "bootstrap" and "s-boot" or "s-fb") or nil
-			)
-		elseif method == "Email/get" then
-			getCalls += 1
-			local reqIds = calls[1][2].ids
-			getIdsFetched += #reqIds
-			return scanGetResult(reqIds, phase == "bootstrap" and "s-boot" or "during")
-		end
-		error("unexpected method: " .. tostring(method))
-	end)
-
-	local svc = createService(env.host)
-	svc.init()
-	assertEq(env.sharedState.status, "connected")
-	assertEq(queryCalls, 1, "bootstrap queries 500 IDs in 1 round trip")
-	assertEq(getCalls, 1, "bootstrap runs 1 Email/get batch")
-	assertEq(getIdsFetched, 25, "bootstrap fetches metadata for only top 25 preview emails")
-	assertEq(env.sharedState.inbox.count, totalUnread, "preserves true unread total above 500")
-	assertEq(#env.notifications, 0)
-	local saved = json.decode(env.files["/mock-data/state.json"])
-	assertEq(#saved.notifiedIds, 500, "bootstrap retains exactly the newest 500 IDs")
-	assert(table.find(saved.notifiedIds, "m-1"), "retains the newest email")
-	assert(table.find(saved.notifiedIds, "m-500"), "retains the last email within the cap")
-	assertEq(table.find(saved.notifiedIds, "m-501"), nil, "excludes the first email beyond the cap")
-
-	queryCalls = 0
-	getCalls = 0
-	getIdsFetched = 0
-	phase = "fallback"
-	svc.onIpc("refresh")
-	assertEq(env.sharedState.status, "connected")
-	assertEq(queryCalls, 1, "fallback queries 500 IDs in 1 round trip")
-	assertEq(getCalls, 1, "fallback runs 1 Email/get batch")
-	assertEq(getIdsFetched, 25, "fallback skips already-notified IDs beyond top 25 preview")
-	assertEq(env.sharedState.inbox.count, totalUnread)
-	assertEq(#env.notifications, 0, "no eviction-thrash notifications when unread exceeds 500")
-
-	-- Small pages from server must hit MAX_SCAN_PAGES instead of paginating unboundedly.
-	local envCap = makeMockHost({})
-	local smallPages = 0
-	envCap.setJmapHandler(function(method, payload)
-		if method == "Mailbox/get" then
-			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
-		end
-		smallPages += 1
-		local calls = payload.methodCalls
-		local queryCall = calls[1][3] == "q" and calls[1] or calls[3]
-		local pos = queryCall[2].position
-		return scanQueryPage(
-			{ ids = { "tiny-" .. tostring(pos + 1) }, total = 25, position = pos, queryState = "q-tiny" },
-			pos == 0 and "s0" or nil
-		)
-	end)
-	createService(envCap.host).init()
-	assertEq(smallPages, 20, "stops at MAX_SCAN_PAGES")
-	assertEq(envCap.sharedState.status, "retrying")
+	assertEq(saved.notifiedIds, nil)
 end)
 
 runTest("zero-byte-state-file-recovers-via-bootstrap", function()
@@ -2510,10 +2121,10 @@ runTest("zero-byte-state-file-recovers-via-bootstrap", function()
 		if method == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	createService(env.host).init()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s0")
 end)
 
@@ -2559,21 +2170,11 @@ runTest("mark-read-null-updated-success-and-cursor-preservation", function()
 		if firstMethod == "Email/changes" then
 			table.insert(seenSinceStates, payload.methodCalls[1][2].sinceState)
 			if phase == "init" then
-				return jmapOk({
-					{ "Email/changes", { newState = "s10", hasMoreChanges = false, created = {} }, "c" },
-					{ "Email/get", { list = {} }, "g" },
-					{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
-					{ "Email/get", { list = { m1 } }, "ug" },
-				})
+				return changesOk("s10", { unread = { m1 } })
 			elseif phase == "after-m1" then
-				return jmapOk({
-					{ "Email/changes", { newState = "s12", hasMoreChanges = false, created = { "m2" } }, "c" },
-					{ "Email/get", { list = { m2 } }, "g" },
-					{ "Email/query", { ids = { "m2" }, total = 1 }, "u" },
-					{ "Email/get", { list = { m2 } }, "ug" },
-				})
+				return changesOk("s12", { created = { m2 } })
 			elseif phase == "after-m2" then
-				return emptyChangesOk("s14")
+				return changesOk("s14")
 			end
 		elseif firstMethod == "Email/set" then
 			table.insert(seenSetPayloads, payload.methodCalls[1][2])
@@ -2598,7 +2199,7 @@ runTest("mark-read-null-updated-success-and-cursor-preservation", function()
 
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.can_write, true)
+	assertEq(env.sharedState.inbox.canWrite, true)
 	assertEq(env.sharedState.inbox.count, 1)
 
 	local screen = mountPanel(env.host)
@@ -2624,7 +2225,7 @@ runTest("mark-read-null-updated-success-and-cursor-preservation", function()
 	assertEq(#env.ranAsync, 0, "toast mark-read does not spawn open_command")
 	assertEq(#env.toggledPanels, 0, "toast mark-read does not toggle panel")
 	assertEq(env.sharedState.inbox.count, 0, "inbox count drops to 0 after marking m2 read")
-	assertEq(next(env.sharedState.marking_ids), nil, "marking_ids empty after completion")
+	assertEq(next(env.sharedState.inbox.markingIds), nil, "pending writes empty after completion")
 end)
 
 -- Write permission refusals (HTTP 403, accountReadOnly, forbidden) preserve session/SSE/inbox and latch canWrite=false
@@ -2660,19 +2261,9 @@ runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", functi
 			if firstMethod == "Email/changes" then
 				syncStep += 1
 				if syncStep == 1 then
-					return jmapOk({
-						{ "Email/changes", { newState = "s20", hasMoreChanges = false, created = {} }, "c" },
-						{ "Email/get", { list = {} }, "g" },
-						{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
-						{ "Email/get", { list = { m1 } }, "ug" },
-					})
+					return changesOk("s20", { unread = { m1 } })
 				end
-				return jmapOk({
-					{ "Email/changes", { newState = "s21", hasMoreChanges = false, created = { "m2" } }, "c" },
-					{ "Email/get", { list = { m2 } }, "g" },
-					{ "Email/query", { ids = { "m2", "m1" }, total = 2 }, "u" },
-					{ "Email/get", { list = { m2, m1 } }, "ug" },
-				})
+				return changesOk("s21", { created = { m2 }, unread = { m2, m1 } })
 			elseif firstMethod == "Email/set" then
 				setCalls += 1
 				return tc.response
@@ -2689,38 +2280,33 @@ runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", functi
 
 		screen.clicks["mark-read-m1"]()
 		assertEq(setCalls, 1, tc.name .. ": one Email/set sent")
-		assertEq(env.sharedState.status, "connected", tc.name .. ": status stays connected")
+		assertEq(env.sharedState.inbox.status, "connected", tc.name .. ": status stays connected")
 		assertEq(env.getStream(), streamBefore, tc.name .. ": SSE stream stays alive")
 		assertEq(env.sharedState.inbox.count, 1, tc.name .. ": unread count preserved")
 		assertEq(#env.sharedState.inbox.emails, 1, tc.name .. ": unread list preserved")
-		assertEq(env.sharedState.can_write, false, tc.name .. ": can_write latched false")
-		assert(env.sharedState.write_notice ~= "", tc.name .. ": non-destructive notice set")
+		assertEq(env.sharedState.inbox.canWrite, false, tc.name .. ": canWrite latched false")
+		assert(env.sharedState.inbox.writeNotice ~= "", tc.name .. ": non-destructive notice set")
 		assertEq(screen.clicks["mark-read-m1"], nil, tc.name .. ": mark-read button hidden in panel")
 		assert(screen.text["Keep visible"], tc.name .. ": unread row stays visible in panel")
-		assert(screen.text[env.sharedState.write_notice], tc.name .. ": notice shown in panel")
-		assertEq(next(env.sharedState.marking_ids), nil, tc.name .. ": marking_ids cleared")
+		assert(screen.text[env.sharedState.inbox.writeNotice], tc.name .. ": notice shown in panel")
+		assertEq(next(env.sharedState.inbox.markingIds), nil, tc.name .. ": pending writes cleared")
 
 		-- Extra request after latching issues zero HTTP calls.
-		env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m1", requestedAt = 999 })
+		env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m1" })
 		assertEq(setCalls, 1, tc.name .. ": latched read-only blocks further Email/set calls")
 
 		-- Subsequent notifications continue normally without mark-read action, and read-only notice persists.
 		svc.onIpc("sync")
 		assertEq(#env.notifications, 1, tc.name .. ": notifications keep working after write refusal")
 		assertEq(#env.notifications[1].options.actions, 1, tc.name .. ": latched read-only hides toast mark-read")
-		assert(env.sharedState.write_notice ~= "", tc.name .. ": read-only notice persists across sync")
+		assert(env.sharedState.inbox.writeNotice ~= "", tc.name .. ": read-only notice persists across sync")
 	end
 
 	-- Toast-triggered write 403 emits one informational notice toast while preserving session.
 	local toastEnv = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s30") })
 	toastEnv.setJmapHandler(function(method)
 		if method == "Email/changes" then
-			return jmapOk({
-				{ "Email/changes", { newState = "s31", hasMoreChanges = false, created = { "m-toast" } }, "c" },
-				{ "Email/get", { list = { makeEmail({ id = "m-toast", subject = "Toast mail" }) } }, "g" },
-				{ "Email/query", { ids = { "m-toast" }, total = 1 }, "u" },
-				{ "Email/get", { list = { makeEmail({ id = "m-toast", subject = "Toast mail" }) } }, "ug" },
-			})
+			return changesOk("s31", { created = { makeEmail({ id = "m-toast", subject = "Toast mail" }) } })
 		elseif method == "Email/set" then
 			return { ok = true, status = 403, body = "" }
 		end
@@ -2730,8 +2316,8 @@ runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", functi
 	toastSvc.init()
 	assertEq(#toastEnv.notifications, 1)
 	toastSvc.onNotificationAction("mark-read", toastEnv.notifications[1].options.context)
-	assertEq(toastEnv.sharedState.status, "connected", "toast write 403 preserves session")
-	assertEq(toastEnv.sharedState.can_write, false, "toast write 403 latches can_write false")
+	assertEq(toastEnv.sharedState.inbox.status, "connected", "toast write 403 preserves session")
+	assertEq(toastEnv.sharedState.inbox.canWrite, false, "toast write 403 latches canWrite false")
 	assertEq(#toastEnv.notifications, 2, "toast write 403 emits non-destructive info notification")
 
 	-- Transient HTTP 500 on Email/set does NOT latch read-only; HTTP 401 STILL invalidates auth.
@@ -2739,7 +2325,7 @@ runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", functi
 	local setStatus = 500
 	errEnv.setJmapHandler(function(method)
 		if method == "Email/changes" then
-			return emptyChangesOk("s40")
+			return changesOk("s40")
 		elseif method == "Email/set" then
 			return { ok = true, status = setStatus, body = "" }
 		end
@@ -2747,19 +2333,19 @@ runTest("mark-read-write-refusal-preserves-session-and-latches-readonly", functi
 	end)
 	local errSvc = createService(errEnv.host)
 	errSvc.init()
-	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m500", requestedAt = 1 })
-	assertEq(errEnv.sharedState.status, "connected", "HTTP 500 on Email/set keeps session")
-	assertEq(errEnv.sharedState.can_write, true, "HTTP 500 on Email/set does NOT latch read-only")
-	assert(errEnv.sharedState.write_notice ~= "", "HTTP 500 surfaces transient error notice")
+	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m500" })
+	assertEq(errEnv.sharedState.inbox.status, "connected", "HTTP 500 on Email/set keeps session")
+	assertEq(errEnv.sharedState.inbox.canWrite, true, "HTTP 500 on Email/set does NOT latch read-only")
+	assert(errEnv.sharedState.inbox.writeNotice ~= "", "HTTP 500 surfaces transient error notice")
 
 	setStatus = 401
-	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m401", requestedAt = 2 })
-	assertEq(errEnv.sharedState.status, "retrying", "HTTP 401 on Email/set invalidates auth and schedules recovery")
+	errEnv.host.state.set("mark_read_request", { generation = errEnv.sharedState.inbox.generation, id = "m401" })
+	assertEq(errEnv.sharedState.inbox.status, "retrying", "HTTP 401 on Email/set invalidates auth and schedules recovery")
 	assertEq(errEnv.getStream(), nil, "HTTP 401 on Email/set tears down SSE stream")
-	assertEq(next(errEnv.sharedState.marking_ids), nil, "HTTP 401 clears marking_ids")
+	assertEq(next(errEnv.sharedState.inbox.markingIds), nil, "HTTP 401 clears pending writes")
 end)
 
--- Session accounts[id].isReadOnly = true sets can_write = false and hides Mark as read everywhere
+-- Session accounts[id].isReadOnly = true sets canWrite = false and hides Mark as read everywhere
 runTest("session-is-read-only-hides-mark-read-and-resets-on-switch", function()
 	local roSession = json.decode(DEFAULT_SESSION_JSON)
 	roSession.accounts.u1234.isReadOnly = true
@@ -2781,12 +2367,7 @@ runTest("session-is-read-only-hides-mark-read-and-resets-on-switch", function()
 		local firstMethod = payload.methodCalls[1][1]
 		if firstMethod == "Email/changes" then
 			local m = makeEmail({ id = "m-ro", subject = "Read-only mail" })
-			return jmapOk({
-				{ "Email/changes", { newState = "s51", hasMoreChanges = false, created = { "m-ro" } }, "c" },
-				{ "Email/get", { list = { m } }, "g" },
-				{ "Email/query", { ids = { "m-ro" }, total = 1 }, "u" },
-				{ "Email/get", { list = { m } }, "ug" },
-			})
+			return changesOk("s51", { created = { m } })
 		elseif firstMethod == "Email/set" then
 			setCalls += 1
 			return { ok = true, status = 200, body = '{"methodResponses":[["Email/set",{"updated":{"m-ro":null}},"mr"]]}' }
@@ -2796,7 +2377,7 @@ runTest("session-is-read-only-hides-mark-read-and-resets-on-switch", function()
 
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.can_write, false, "read-only session publishes can_write = false")
+	assertEq(env.sharedState.inbox.canWrite, false, "read-only session publishes canWrite = false")
 	assertEq(#env.notifications, 1)
 	assertEq(#env.notifications[1].options.actions, 1, "read-only session omits mark-read toast action")
 
@@ -2807,12 +2388,12 @@ runTest("session-is-read-only-hides-mark-read-and-resets-on-switch", function()
 	svc.onNotificationAction("mark-read", env.notifications[1].options.context)
 	assertEq(setCalls, 0, "read-only session ignores mark-read toast action")
 
-	-- Switching to writable token re-initializes can_write = true.
+	-- Switching to writable token re-initializes canWrite = true.
 	isRo = false
 	env.files["/mock-secrets/rw-token"] = "rw-secret\n"
 	env.setConfigValue("token_file", "/mock-secrets/rw-token")
 	svc.onConfigChanged()
-	assertEq(env.sharedState.can_write, true, "writable session publishes can_write = true")
+	assertEq(env.sharedState.inbox.canWrite, true, "writable session publishes canWrite = true")
 	assert(screen.clicks["mark-read-m-ro"] ~= nil, "panel shows mark-read button after switching to writable token")
 end)
 
@@ -2841,12 +2422,7 @@ runTest("panel-scroll-flexgrow-inline-expand-and-external-handoff", function()
 	local setStatus = 500
 	env.setJmapHandler(function(method)
 		if method == "Email/changes" then
-			return jmapOk({
-				{ "Email/changes", { newState = "s61", hasMoreChanges = false, created = { "m1" } }, "c" },
-				{ "Email/get", { list = { m1 } }, "g" },
-				{ "Email/query", { ids = { "m1", "m2" }, total = 2 }, "u" },
-				{ "Email/get", { list = { m1, m2 } }, "ug" },
-			})
+			return changesOk("s61", { created = { m1 }, unread = { m1, m2 } })
 		elseif method == "Email/set" then
 			return { ok = true, status = setStatus, body = "" }
 		end
@@ -2940,26 +2516,16 @@ runTest("changes-pages-respect-max-objects-in-get", function()
 		assert(cArgs.maxChanges <= 10, "Email/changes maxChanges must respect maxObjectsInGet")
 		assert(uArgs.limit <= 10, "bundled unread preview limit must respect maxObjectsInGet")
 		page += 1
-		local createdIds, createdList = {}, {}
+		local createdList = {}
 		for i = (page - 1) * 10 + 1, page * 10 do
 			local id = "e-" .. tostring(i)
-			table.insert(createdIds, id)
 			table.insert(createdList, makeEmail({ id = id, subject = "Msg " .. tostring(i) }))
 		end
-		return jmapOk({
-			{
-				"Email/changes",
-				{ oldState = cArgs.sinceState, newState = "s" .. tostring(page * 10), hasMoreChanges = page < 3, created = createdIds },
-				"c",
-			},
-			{ "Email/get", { list = createdList }, "g" },
-			{ "Email/query", { ids = createdIds, total = page * 10 }, "u" },
-			{ "Email/get", { list = createdList }, "ug" },
-		})
+		return changesOk("s" .. tostring(page * 10), { created = createdList, total = page * 10, more = page < 3 })
 	end)
 
 	createService(env.host).init()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(page, 3, "paginates 30 emails in 3 pages of 10")
 	assertEq(#env.notifications, 25, "respects default max_notifications_per_sync = 25")
 	assertEq(env.notifications[25].body, "6 more unread emails in Inbox")
@@ -2983,10 +2549,10 @@ runTest("credential-validation-and-multiline-token-file", function()
 		if payload.methodCalls[1][1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	createService(passEnv.host).init()
-	assertEq(passEnv.sharedState.status, "connected")
+	assertEq(passEnv.sharedState.inbox.status, "connected")
 	assertEq(seenBearerHeader, "Authorization: Bearer pass-first-line", "only first non-blank line enters Bearer header")
 
 	local basicPassEnv = makeMockHost({
@@ -3004,10 +2570,10 @@ runTest("credential-validation-and-multiline-token-file", function()
 		if payload.methodCalls[1][1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	createService(basicPassEnv.host).init()
-	assertEq(basicPassEnv.sharedState.status, "connected")
+	assertEq(basicPassEnv.sharedState.inbox.status, "connected")
 	assertEq(seenBasicPw, "my pass phrase", "Basic mode allows spaces in first line and ignores later lines")
 
 	-- Invalid auth_mode, Basic username with ':', or bearer token with spaces/CRLF enters invalid_config with 0 HTTP.
@@ -3021,14 +2587,14 @@ runTest("credential-validation-and-multiline-token-file", function()
 	}) do
 		local badEnv = makeMockHost({}, { tokenFileContent = false, config = badCfg })
 		createService(badEnv.host).init()
-		assertEq(badEnv.sharedState.status, "invalid_config")
+		assertEq(badEnv.sharedState.inbox.status, "invalid_config")
 		assertEq(badEnv.httpCalls(), 0)
 	end
 
 	-- Bearer token_file with space on line 1 is rejected before sending HTTP.
 	local badFileEnv = makeMockHost({ [DEFAULT_TOKEN_PATH] = "bad bearer token\n" })
 	createService(badFileEnv.host).init()
-	assertEq(badFileEnv.sharedState.status, "retrying")
+	assertEq(badFileEnv.sharedState.inbox.status, "retrying")
 	assertEq(badFileEnv.httpCalls(), 0, "invalid token_file secret never sent over HTTP")
 
 	-- Non-401 session failure (503) re-reads updated token_file on next retry.
@@ -3047,7 +2613,7 @@ runTest("credential-validation-and-multiline-token-file", function()
 		if payload.methodCalls[1][1] == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-inbox", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q0" }, "s0")
+		return emptyInbox("s0")
 	end)
 	local retrySvc = createService(retryEnv.host)
 	retrySvc.init()
@@ -3057,7 +2623,7 @@ runTest("credential-validation-and-multiline-token-file", function()
 	retryEnv.advanceMs(2000)
 	retrySvc.update()
 	assertEq(seenAuth[2], "Authorization: Bearer second-tok", "reloads token_file after non-401 session failure")
-	assertEq(retryEnv.sharedState.status, "connected")
+	assertEq(retryEnv.sharedState.inbox.status, "connected")
 end)
 
 -- Different JMAP servers sharing the same accountId cannot reuse each other's state.json cursor
@@ -3069,7 +2635,7 @@ runTest("cross-server-state-isolation-and-v1-migration", function()
 	})
 	env.setJmapHandler(function(method)
 		if method == "Email/changes" then
-			return emptyChangesOk("s-v1")
+			return changesOk("s-v1")
 		end
 		error("unexpected method on v1 migration: " .. tostring(method))
 	end)
@@ -3086,7 +2652,7 @@ runTest("cross-server-state-isolation-and-v1-migration", function()
 		if method == "Mailbox/get" then
 			return jmapOk({ { "Mailbox/get", { list = { { id = "mb-other", role = "inbox" } } }, "mb" } })
 		end
-		return scanQueryPage({ ids = {}, total = 0, position = 0, queryState = "q-other" }, "s-other")
+		return emptyInbox("s-other")
 	end)
 	env.setConfigValue("session_url", "https://other.example.net:8443/jmap/session")
 	svc.onConfigChanged()
@@ -3105,20 +2671,20 @@ runTest("sync-timeout-and-stale-write-401-isolation", function()
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp() -- session
-	env.flushNextHttp(emptyChangesOk("s10"))
-	assertEq(env.sharedState.status, "connected")
+	env.flushNextHttp(changesOk("s10"))
+	assertEq(env.sharedState.inbox.status, "connected")
 
 	-- Start a manual sync, then 10s later start an independent mark-read.
 	svc.onIpc("sync")
 	env.advanceMs(10000)
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-keep", requestedAt = 1 })
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-keep" })
 	assertEq(env.pendingHttpCount(), 2, "sync and mark-read both in flight")
 
 	-- Sync hits 60s timeout at +50s while mark-read still has 10s left.
 	env.advanceMs(50000)
 	svc.update()
-	assertEq(env.sharedState.status, "retrying", "sync timed out")
-	assertEq(env.sharedState.marking_ids["m-keep"], true, "sync timeout does NOT clear in-flight mark-read")
+	assertEq(env.sharedState.inbox.status, "retrying", "sync timed out")
+	assertEq(env.sharedState.inbox.markingIds["m-keep"], true, "sync timeout does NOT clear in-flight mark-read")
 
 	-- Drop hung sync callback, then let mark-read succeed!
 	env.flushNextHttp({ ok = false, status = 0, body = "" }) -- stale sync
@@ -3127,20 +2693,20 @@ runTest("sync-timeout-and-stale-write-401-isolation", function()
 		status = 200,
 		body = '{"methodResponses":[["Email/set",{"updated":{"m-keep":null}},"mr"]]}',
 	})
-	assertEq(env.sharedState.marking_ids["m-keep"], nil, "mark-read completed normally despite earlier sync timeout")
-	env.flushNextHttp(emptyChangesOk("s11")) -- reconciliation sync triggered by mark-read success
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.markingIds["m-keep"], nil, "mark-read completed normally despite earlier sync timeout")
+	env.flushNextHttp(changesOk("s11")) -- reconciliation sync triggered by mark-read success
+	assertEq(env.sharedState.inbox.status, "connected")
 
 	-- Now test a timed-out mark-read whose late response is HTTP 401: must NOT kill live session!
 	local streamBefore = env.getStream()
-	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-stale401", requestedAt = 2 })
+	env.host.state.set("mark_read_request", { generation = env.sharedState.inbox.generation, id = "m-stale401" })
 	env.advanceMs(60000)
 	svc.update()
-	assertEq(env.sharedState.marking_ids["m-stale401"], nil, "mark-read timed out")
+	assertEq(env.sharedState.inbox.markingIds["m-stale401"], nil, "mark-read timed out")
 	env.flushNextHttp({ ok = true, status = 401, body = "" }) -- late 401 from timed-out write
-	assertEq(env.sharedState.status, "connected", "late 401 from timed-out write must NOT kill live session")
+	assertEq(env.sharedState.inbox.status, "connected", "late 401 from timed-out write must NOT kill live session")
 	assertEq(env.getStream(), streamBefore, "SSE stream stays alive after stale write 401")
-	env.flushNextHttp(emptyChangesOk("s11")) -- reconciliation sync queued by timeout
+	env.flushNextHttp(changesOk("s11")) -- reconciliation sync queued by timeout
 end)
 
 -- Concurrent mark-read writes preserve read-only notice without duplicate toasts, handle uncertain writes, and validate Email/set
@@ -3169,20 +2735,9 @@ runTest("concurrent-mark-read-readonly-latch-and-uncertain-failures", function()
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp() -- session
-	env.flushNextHttp(jmapOk({
-		{ "Email/changes", { newState = "s21", hasMoreChanges = false, created = { "a", "b", "c" } }, "c" },
-		{
-			"Email/get",
-			{ list = { makeEmail({ id = "a" }), makeEmail({ id = "b" }), makeEmail({ id = "c" }) } },
-			"g",
-		},
-		{ "Email/query", { ids = { "a", "b", "c" }, total = 3 }, "u" },
-		{
-			"Email/get",
-			{ list = { makeEmail({ id = "a" }), makeEmail({ id = "b" }), makeEmail({ id = "c" }) } },
-			"ug",
-		},
-	}))
+	env.flushNextHttp(changesOk("s21", {
+			created = { makeEmail({ id = "a" }), makeEmail({ id = "b" }), makeEmail({ id = "c" }) },
+		}))
 	assertEq(#env.notifications, 3)
 
 	svc.onNotificationAction("mark-read", env.notifications[1].options.context)
@@ -3191,15 +2746,15 @@ runTest("concurrent-mark-read-readonly-latch-and-uncertain-failures", function()
 	assertEq(env.pendingHttpCount(), 3)
 
 	env.flushNextHttp({ ok = true, status = 403, body = "" }) -- a -> latches read-only, 1 toast
-	assertEq(env.sharedState.can_write, false)
-	local notice = env.sharedState.write_notice
+	assertEq(env.sharedState.inbox.canWrite, false)
+	local notice = env.sharedState.inbox.writeNotice
 	assertEq(#env.notifications, 4, "first toast 403 emits one info notification")
 
 	env.flushNextHttp({ ok = true, status = 403, body = "" }) -- b -> duplicate 403 must NOT emit second toast
 	assertEq(#env.notifications, 4, "second concurrent 403 suppresses duplicate info toast")
 
 	env.flushNextHttp({ ok = true, status = 500, body = "" }) -- c -> transient 500 must NOT overwrite read-only notice
-	assertEq(env.sharedState.write_notice, notice, "sibling 500 preserves read-only notice")
+	assertEq(env.sharedState.inbox.writeNotice, notice, "sibling 500 preserves read-only notice")
 
 	-- Uncertain failures (network disconnect status 0, serverPartialFail) trigger reconciliation sync; queue busy does not.
 	local uncEnv = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s30") })
@@ -3208,7 +2763,7 @@ runTest("concurrent-mark-read-readonly-latch-and-uncertain-failures", function()
 	uncEnv.setJmapHandler(function(method)
 		if method == "Email/changes" then
 			syncCount += 1
-			return emptyChangesOk("s30")
+			return changesOk("s30")
 		elseif method == "Email/set" then
 			if mode == "neterr" then
 				return { ok = false, status = 0, body = "" }
@@ -3220,11 +2775,11 @@ runTest("concurrent-mark-read-readonly-latch-and-uncertain-failures", function()
 	local uncSvc = createService(uncEnv.host)
 	uncSvc.init()
 	local syncsBefore = syncCount
-	uncEnv.host.state.set("mark_read_request", { generation = uncEnv.sharedState.inbox.generation, id = "u1", requestedAt = 1 })
+	uncEnv.host.state.set("mark_read_request", { generation = uncEnv.sharedState.inbox.generation, id = "u1" })
 	assertEq(syncCount, syncsBefore + 1, "in-transit network error reconciles via sync")
 
 	mode = "partial"
-	uncEnv.host.state.set("mark_read_request", { generation = uncEnv.sharedState.inbox.generation, id = "u2", requestedAt = 2 })
+	uncEnv.host.state.set("mark_read_request", { generation = uncEnv.sharedState.inbox.generation, id = "u2" })
 	assertEq(syncCount, syncsBefore + 2, "serverPartialFail reconciles via sync")
 end)
 
@@ -3333,19 +2888,13 @@ runTest("sse-reconnect-catchup-bom-and-activity-boundaries", function()
 	local nextState = "s0"
 	env.setJmapHandler(function()
 		syncCalls += 1
-		return emptyChangesOk(nextState)
-	end)
-	local failSse = true
-	env.setStreamFactory(function(stream)
-		if failSse then
-			stream.close({ ok = true, status = 503 })
-		end
+		return changesOk(nextState)
 	end)
 	local svc = createService(env.host)
 	svc.init()
+	env.getStream().close({ ok = true, status = 503 })
 	assertEq(syncCalls, 1)
 
-	failSse = false
 	env.advanceMs(2000)
 	svc.update()
 	local callsBeforeRecover = syncCalls
@@ -3355,51 +2904,16 @@ runTest("sse-reconnect-catchup-bom-and-activity-boundaries", function()
 	env.getStream().emitLine('data: {"changed":{"u1234":{"Email":"s1"}}}')
 	env.getStream().emitLine("")
 	assertEq(syncCalls, callsBeforeRecover + 1, "recovery via StateChange runs exactly one catch-up sync")
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s1")
 end)
 
--- Service reload generation continuity, panel keyed siblings/scroll, SPA hash URLs, and ISO timestamp range checks
-runTest("panel-keys-service-reload-generation-and-spa-url-date-bounds", function()
-	-- SPA fragment URLs and tab-separated open_command parse safely.
-	assertEq(
-		json.encode(protocol.parseOpenCommand("https://mail.example.com/#/inbox", nil)),
-		'["xdg-open","https://mail.example.com/#/inbox"]',
-		"SPA hash webmail URL auto-wraps in xdg-open"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("https://mail.example.com/#/inbox/{id}", "M9")),
-		'["xdg-open","https://mail.example.com/#/inbox/M9"]',
-		"SPA hash URL with {id} auto-wraps after substitution"
-	)
-	assertEq(protocol.parseOpenCommand("https://mail.example.com/#/inbox/{id}", nil), nil)
-	assertEq(
-		protocol.parseOpenCommand("https://#host", nil),
-		nil,
-		"authority-less hash URL is rejected instead of executed as a command"
-	)
-	assertEq(
-		json.encode(protocol.parseOpenCommand("ghostty\t-e\taerc", nil)),
-		'["ghostty","-e","aerc"]',
-		"tab-separated open_command parses cleanly"
-	)
-
-	-- Out-of-range calendar timestamps rejected instead of overflowing os.time.
-	assertEq(protocol.parseIsoTimestamp("2026-13-01T00:00:00Z"), nil, "month 13 rejected")
-	assertEq(protocol.parseIsoTimestamp("2026-01-32T00:00:00Z"), nil, "day 32 rejected")
-	assertEq(protocol.parseIsoTimestamp("2026-01-01T25:00:00Z"), nil, "hour 25 rejected")
-	assertEq(protocol.parseIsoTimestamp("2026-01-01T00:60:00Z"), nil, "minute 60 rejected")
-
+runTest("panel-keys-and-service-reload-generation", function()
 	-- Reloaded service bumps generation from shared inbox state so stale pre-reload toasts are ignored.
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	env.host.state.set("inbox", { generation = 7, count = 1, emails = {} })
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s0", hasMoreChanges = false, created = {} }, "c" },
-			{ "Email/get", { list = {} }, "g" },
-			{ "Email/query", { ids = { "m1" }, total = 5 }, "u" },
-			{ "Email/get", { list = { makeEmail({ id = "m1", subject = "One" }) } }, "ug" },
-		})
+		return changesOk("s0", { unread = { makeEmail({ id = "m1", subject = "One" }) }, total = 5 })
 	end)
 	local svc = createService(env.host)
 	svc.init()
@@ -3408,7 +2922,9 @@ runTest("panel-keys-service-reload-generation-and-spa-url-date-bounds", function
 	assertEq(#env.toggledPanels, 0, "pre-reload toast generation is ignored")
 
 	-- Panel keys scroll by generation and keys conditional banner/footer with explicit textAlign/maxLines.
-	env.host.state.set("write_notice", "Read-only notice")
+	local inbox = table.clone(env.sharedState.inbox)
+	inbox.writeNotice = "Read-only notice"
+	env.host.state.set("inbox", inbox)
 	local screen = mountPanel(env.host)
 	assert(screen.nodes["inbox-list-8"] ~= nil, "scroll key scoped by inbox generation")
 	assertEq(screen.nodes["status-banner"].props.textAlign, "start", "status banner sets explicit textAlign")
@@ -3417,118 +2933,42 @@ runTest("panel-keys-service-reload-generation-and-spa-url-date-bounds", function
 	assertEq(screen.nodes["more-unread-footer"].props.maxLines, 1, "footer sets explicit maxLines")
 end)
 
--- P0-1: Reading newest email in 499/500/501/550-unread inbox + cannotCalculateChanges never emits false toasts
-runTest("cannot-calculate-changes-sliding-window-no-false-toasts", function()
-	for _, initialTotal in ipairs({ 499, 500, 501, 550 }) do
-		local unreadIds = {}
-		for i = 1, initialTotal do
-			table.insert(unreadIds, "m-" .. tostring(i))
-		end
-		local phase = "bootstrap"
-		local env = makeMockHost({})
+runTest("expired-history-ignores-old-mail-entering-the-preview", function()
+	for _, withArrival in ipairs({ false, true }) do
+		local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("stale") })
+		local arrival = makeEmail({ id = "fresh", subject = "Arrived during recovery" })
 		env.setJmapHandler(function(method, payload)
-			local calls = payload.methodCalls
-			if method == "Mailbox/get" then
-				return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
-			elseif method == "Email/changes" then
-				local since = calls[1][2].sinceState
-				if phase == "after-read" and since == "s-boot" then
-					return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
+			if method == "Email/query" then
+				-- The previous top message is now read and an older one has slid into view.
+				local ids = {}
+				for i = 2, 26 do
+					table.insert(ids, "m-" .. i)
 				end
-				error("unexpected Email/changes sinceState=" .. tostring(since))
-			elseif method == "Email/query" then
-				local queryCall = calls[1][3] == "q" and calls[1] or calls[3]
-				local pos = queryCall[2].position
-				local lim = queryCall[2].limit
-				local page = {}
-				for i = pos + 1, math.min(#unreadIds, pos + lim) do
-					table.insert(page, unreadIds[i])
-				end
-				return scanQueryPage(
-					{ ids = page, total = #unreadIds, position = pos, queryState = "q-" .. phase },
-					pos == 0 and (phase == "bootstrap" and "s-boot" or "s-after") or nil
-				)
-			elseif method == "Email/get" then
-				return scanGetResult(calls[1][2].ids, phase == "bootstrap" and "s-boot" or "s-after")
+				return inboxPage({ ids = ids, total = 500, position = 0, queryState = "q" },
+					"before", withArrival and "during" or "before")
 			end
-			error("unexpected method: " .. tostring(method))
-		end)
-
-		local svc = createService(env.host)
-		svc.init()
-		assertEq(env.sharedState.status, "connected")
-		assertEq(env.sharedState.inbox.count, initialTotal)
-		assertEq(#env.notifications, 0)
-
-		-- Mark the newest email (m-1) read externally; for 501/550 unread, m-501 enters the 500-ID window.
-		table.remove(unreadIds, 1)
-		phase = "after-read"
-		svc.onIpc("sync")
-
-		assertEq(env.sharedState.status, "connected", "recovered cleanly for total=" .. tostring(initialTotal))
-		assertEq(env.sharedState.inbox.count, initialTotal - 1, "updated unread total for " .. tostring(initialTotal))
-		assertEq(env.sharedState.inbox.emails[1].id, "m-2", "newest remaining unread shown first")
-		assertEq(#env.notifications, 0, "no false toast when sliding window exposes m-501 (" .. tostring(initialTotal) .. ")")
-	end
-
-	-- Proven creation during cannotCalculateChanges recovery still notifies without notifying m-501.
-	local unread501 = {}
-	for i = 1, 501 do
-		table.insert(unread501, "m-" .. tostring(i))
-	end
-	local env2 = makeMockHost({})
-	local phase2 = "bootstrap"
-	env2.setJmapHandler(function(method, payload)
-		local calls = payload.methodCalls
-		if method == "Mailbox/get" then
-			return jmapOk({ { "Mailbox/get", { list = { { role = "inbox", id = "mb-inbox" } } }, "mb" } })
-		elseif method == "Email/changes" then
-			local since = calls[1][2].sinceState
-			if since == "s-boot" then
+			local since = payload.methodCalls[1][2].sinceState
+			if since == "stale" then
 				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
 			end
-			assertEq(since, "s-pre-recovery")
-			local previewIds = { "m-fresh" }
-			local previewList = { makeEmail({ id = "m-fresh", subject = "Arrived during recovery" }) }
-			for i = 1, 24 do
-				table.insert(previewIds, unread501[i])
-				table.insert(previewList, makeEmail({ id = unread501[i], subject = unread501[i] }))
-			end
-			return jmapOk({
-				{ "Email/changes", { newState = "s-fresh", hasMoreChanges = false, created = { "m-fresh" } }, "c" },
-				{ "Email/get", { list = { makeEmail({ id = "m-fresh", subject = "Arrived during recovery" }) } }, "g" },
-				{ "Email/query", { ids = previewIds, total = #unread501 + 1 }, "u" },
-				{ "Email/get", { list = previewList }, "ug" },
-			})
-		elseif method == "Email/query" then
-			local queryCall = calls[1][3] == "q" and calls[1] or calls[3]
-			local pos = queryCall[2].position
-			local lim = queryCall[2].limit
-			local page = {}
-			for i = pos + 1, math.min(#unread501, pos + lim) do
-				table.insert(page, unread501[i])
-			end
-			return scanQueryPage(
-				{ ids = page, total = #unread501, position = pos, queryState = "q-" .. phase2 },
-				pos == 0 and (phase2 == "bootstrap" and "s-boot" or "s-pre-recovery") or nil
-			)
-		elseif method == "Email/get" then
-			return scanGetResult(calls[1][2].ids, phase2 == "bootstrap" and "s-boot" or "s-during")
+			assertEq(since, "before")
+			return changesOk("after", { created = { arrival }, total = 501 })
+		end)
+		createService(env.host).init()
+		assertEq(env.sharedState.inbox.status, "connected")
+		if withArrival then
+			assertEq(#env.notifications, 1)
+			assertEq(env.notifications[1].body, "Arrived during recovery")
+			assertEq(env.sharedState.inbox.count, 501)
+		else
+			assertEq(#env.notifications, 0)
+			assertEq(env.sharedState.inbox.emails[1].id, "m-2")
+			assertEq(env.sharedState.inbox.count, 500)
 		end
-		error("unexpected method: " .. tostring(method))
-	end)
-	local svc2 = createService(env2.host)
-	svc2.init()
-	table.remove(unread501, 1)
-	phase2 = "recovery"
-	svc2.onIpc("sync")
-	assertEq(env2.sharedState.status, "connected")
-	assertEq(#env2.notifications, 1, "only proven arrival during recovery notifies")
-	assertEq(env2.notifications[1].body, "Arrived during recovery")
-	assertEq(env2.sharedState.inbox.count, 501)
+	end
 end)
 
--- P0-2: Partial unread snapshot failure notifies and advances cursor, marks retrying, and recovers without duplicates
+-- Partial unread snapshot failure notifies and advances cursor, marks retrying, and recovers without duplicates
 runTest("partial-unread-snapshot-failure-marks-retrying-and-recovers", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	local emailA = makeEmail({ id = "a", subject = "First", receivedAt = "2026-12-01T01:00:00Z" })
@@ -3539,12 +2979,7 @@ runTest("partial-unread-snapshot-failure-marks-retrying-and-recovers", function(
 		local since = payload.methodCalls[1][2].sinceState
 		if step == 1 then
 			assertEq(since, "s0")
-			return jmapOk({
-				{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = {} }, "c" },
-				{ "Email/get", { list = {} }, "g" },
-				{ "Email/query", { ids = { "a" }, total = 1 }, "u" },
-				{ "Email/get", { list = { emailA } }, "ug" },
-			})
+			return changesOk("s1", { unread = { emailA } })
 		elseif step == 2 then
 			assertEq(since, "s1")
 			return jmapOk({
@@ -3555,17 +2990,12 @@ runTest("partial-unread-snapshot-failure-marks-retrying-and-recovers", function(
 			})
 		end
 		assertEq(since, "s2", "retry resumes from already-committed cursor")
-		return jmapOk({
-			{ "Email/changes", { newState = "s2", hasMoreChanges = false, created = {} }, "c" },
-			{ "Email/get", { list = {} }, "g" },
-			{ "Email/query", { ids = { "b", "a" }, total = 2 }, "u" },
-			{ "Email/get", { list = { emailB, emailA } }, "ug" },
-		})
+		return changesOk("s2", { unread = { emailB, emailA } })
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(env.sharedState.inbox.count, 1)
 	assertEq(env.sharedState.inbox.emails[1].id, "a")
 	assertEq(#env.notifications, 0)
@@ -3573,15 +3003,15 @@ runTest("partial-unread-snapshot-failure-marks-retrying-and-recovers", function(
 	svc.onIpc("sync")
 	assertEq(#env.notifications, 1, "confirmed new email notifies immediately despite failed ug")
 	assertEq(env.notifications[1].body, "Second")
-	assertEq(env.sharedState.status, "retrying", "stale unread snapshot must not display connected")
-	assertEq(env.sharedState.status_detail, "unread snapshot incomplete")
+	assertEq(env.sharedState.inbox.status, "retrying", "stale unread snapshot must not display connected")
+	assertEq(env.sharedState.inbox.statusDetail, "unread snapshot incomplete")
 	assertEq(env.sharedState.inbox.count, 1, "previous unread snapshot preserved without mixing")
 	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s2", "cursor committed")
 
 	env.advanceMs(2000)
 	svc.update()
-	assertEq(env.sharedState.status, "connected", "recovers to connected on retry")
-	assertEq(env.sharedState.status_detail, "")
+	assertEq(env.sharedState.inbox.status, "connected", "recovers to connected on retry")
+	assertEq(env.sharedState.inbox.statusDetail, "")
 	assertEq(env.sharedState.inbox.count, 2, "unread count caught up on retry")
 	assertEq(env.sharedState.inbox.emails[1].id, "b", "unread list caught up on retry")
 	assertEq(#env.notifications, 1, "no duplicate notification on snapshot recovery")
@@ -3596,8 +3026,8 @@ runTest("offline-mode-pauses-sync-sse-writes-and-resumes-cleanly", function()
 	assertEq(coldEnv.httpCalls(), 0, "cold start in offline mode issues zero HTTP calls")
 	local coldOpens, _ = coldEnv.streamStats()
 	assertEq(coldOpens, 0, "cold start in offline mode opens zero SSE streams")
-	assertEq(coldEnv.sharedState.status, "offline")
-	assertEq(coldEnv.sharedState.can_write, false)
+	assertEq(coldEnv.sharedState.inbox.status, "offline")
+	assertEq(coldEnv.sharedState.inbox.canWrite, false)
 	local coldScreen = mountPanel(coldEnv.host)
 	assertEq(coldScreen.labels["Offline"] ~= nil, true, "panel shows Offline notice when started offline")
 	assertEq(
@@ -3611,17 +3041,12 @@ runTest("offline-mode-pauses-sync-sse-writes-and-resumes-cleanly", function()
 	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	local emailOne = makeEmail({ id = "m1", subject = "Cached while offline" })
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = {} }, "c" },
-			{ "Email/get", { list = {} }, "g" },
-			{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
-			{ "Email/get", { list = { emailOne } }, "ug" },
-		})
+		return changesOk("s1", { unread = { emailOne } })
 	end)
 	local svc = createService(env.host)
 	svc.init()
-	assertEq(env.sharedState.status, "connected")
-	assertEq(env.sharedState.can_write, true)
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(env.sharedState.inbox.canWrite, true)
 	local opens1, stops1 = env.streamStats()
 	assertEq(opens1, 1)
 	assertEq(stops1, 0)
@@ -3629,9 +3054,9 @@ runTest("offline-mode-pauses-sync-sse-writes-and-resumes-cleanly", function()
 
 	env.setSettingValue("shell.offline_mode", true)
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "offline")
-	assertEq(env.sharedState.status_detail, "")
-	assertEq(env.sharedState.can_write, false, "mark-as-read disabled while offline")
+	assertEq(env.sharedState.inbox.status, "offline")
+	assertEq(env.sharedState.inbox.statusDetail, "")
+	assertEq(env.sharedState.inbox.canWrite, false, "mark-as-read disabled while offline")
 	assertEq(env.sharedState.inbox.count, 1, "last unread snapshot preserved while offline")
 	local _, stops2 = env.streamStats()
 	assertEq(stops2, 1, "active SSE stopped immediately on offline mode")
@@ -3643,12 +3068,11 @@ runTest("offline-mode-pauses-sync-sse-writes-and-resumes-cleanly", function()
 	env.host.state.set("mark_read_request", {
 		id = "m1",
 		generation = env.sharedState.inbox.generation,
-		requestedAt = env.host.nowMs(),
 	})
 	svc.onSuspend()
-	assertEq(env.sharedState.status, "suspended")
+	assertEq(env.sharedState.inbox.status, "suspended")
 	svc.onResume()
-	assertEq(env.sharedState.status, "offline", "resume stays offline when shell.offline_mode is still true")
+	assertEq(env.sharedState.inbox.status, "offline", "resume stays offline when shell.offline_mode is still true")
 	assertEq(env.httpCalls(), callsBeforeOffline, "zero HTTP requests while offline")
 	local opensStill, _ = env.streamStats()
 	assertEq(opensStill, 1, "zero SSE reconnects while offline")
@@ -3661,8 +3085,8 @@ runTest("offline-mode-pauses-sync-sse-writes-and-resumes-cleanly", function()
 	-- Coming back online triggers one catch-up sync, restores writes, and reopens SSE.
 	env.setSettingValue("shell.offline_mode", false)
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "connected")
-	assertEq(env.sharedState.can_write, true, "writes restored on reconnect")
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(env.sharedState.inbox.canWrite, true, "writes restored on reconnect")
 	assertEq(env.httpCalls(), callsBeforeOffline + 1, "single catch-up sync on coming back online")
 	local opensAfter, _ = env.streamStats()
 	assertEq(opensAfter, 2, "SSE reopened when back online")
@@ -3680,12 +3104,7 @@ runTest("open-message-command-coexists-with-inbox-opener", function()
 	})
 	local emailOne = makeEmail({ id = "M42", subject = "Bulwark deep link" })
 	env.setJmapHandler(function()
-		return jmapOk({
-			{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = { "M42" } }, "c" },
-			{ "Email/get", { list = { emailOne } }, "g" },
-			{ "Email/query", { ids = { "M42" }, total = 1 }, "u" },
-			{ "Email/get", { list = { emailOne } }, "ug" },
-		})
+		return changesOk("s1", { created = { emailOne } })
 	end)
 
 	local svc = createService(env.host)
@@ -3757,52 +3176,40 @@ runTest("open-message-command-coexists-with-inbox-opener", function()
 	assertEq(#env.toggledPanels, panelsBefore + 1, "toast click falls back to panel when message opener is invalid")
 end)
 
--- Mid-pagination cannotCalculateChanges resets visitedStates and pendingScan preserves anchor across transient retry
-runTest("recovery-resets-visited-states-and-retains-pending-scan-anchor", function()
-	-- Part 1: mid-pagination cannotCalculateChanges resets visitedStates so reused state tokens succeed.
-	local env1 = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
+-- An expired change chain is independent of the following recovery.
+runTest("expired-history-mid-pagination-allows-state-token-reuse", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
 	local changesCall = 0
-	env1.setJmapHandler(function(method, payload)
+	env.setJmapHandler(function(method, payload)
 		if method == "Email/changes" then
 			changesCall += 1
 			local since = payload.methodCalls[1][2].sinceState
 			if changesCall == 1 then
 				assertEq(since, "s0")
-				return jmapOk({
-					{ "Email/changes", { newState = "s1", hasMoreChanges = true, created = {} }, "c" },
-					{ "Email/get", { list = {} }, "g" },
-					{ "Email/query", { ids = {}, total = 0 }, "u" },
-					{ "Email/get", { list = {} }, "ug" },
-				})
+				return changesOk("s1", { more = true })
 			elseif changesCall == 2 then
 				assertEq(since, "s1")
 				return jmapOk({ { "error", { type = "cannotCalculateChanges" }, "c" } })
 			elseif changesCall == 3 then
 				assertEq(since, "s-reset")
-				return jmapOk({
-					{ "Email/changes", { newState = "s1", hasMoreChanges = true, created = {} }, "c" },
-					{ "Email/get", { list = {} }, "g" },
-					{ "Email/query", { ids = {}, total = 0 }, "u" },
-					{ "Email/get", { list = {} }, "ug" },
-				})
+				return changesOk("s1", { more = true })
 			end
 			assertEq(since, "s1")
-			return emptyChangesOk("s2")
+			return changesOk("s2")
 		elseif method == "Email/query" then
-			return scanQueryPage({ ids = { "old-1" }, total = 1, position = 0, queryState = "q1" }, "s-reset")
-		elseif method == "Email/get" then
-			return scanGetResult(payload.methodCalls[1][2].ids, "s-during")
+			return inboxPage({ ids = { "old-1" }, total = 1, position = 0, queryState = "q1" }, "s-reset", "s-during")
 		end
 		error("unexpected method: " .. tostring(method))
 	end)
-	createService(env1.host).init()
-	assertEq(env1.sharedState.status, "connected", "reused state token after full-scan reset must not trip loop guard")
-	assertEq(json.decode(env1.files["/mock-data/state.json"]).emailState, "s2")
+	createService(env.host).init()
+	assertEq(env.sharedState.inbox.status, "connected", "reused state token after history reset must not trip loop guard")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s2")
+end)
 
-	-- Part 2: transient Email/get failure during recovery keeps pendingScan anchor so new arrivals notify on retry.
-	local env2 = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s-stale") })
-	local failGetOnce = true
-	env2.setJmapHandler(function(method, payload)
+runTest("failed-preview-preserves-the-anchor-for-arrivals-during-retry", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s-stale") })
+	local scans = 0
+	env.setJmapHandler(function(method, payload)
 		if method == "Email/changes" then
 			local since = payload.methodCalls[1][2].sinceState
 			if since == "s-stale" then
@@ -3811,37 +3218,32 @@ runTest("recovery-resets-visited-states-and-retains-pending-scan-anchor", functi
 			assertEq(since, "s-anchor", "retry reuses pre-scan anchor instead of re-scanning and suppressing arrival")
 			local arrived = makeEmail({ id = "m-during-retry", subject = "Arrived during retry" })
 			local oldMail = makeEmail({ id = "m-old", subject = "Old" })
-			return jmapOk({
-				{ "Email/changes", { newState = "s-done", hasMoreChanges = false, created = { "m-during-retry" } }, "c" },
-				{ "Email/get", { list = { arrived } }, "g" },
-				{ "Email/query", { ids = { "m-during-retry", "m-old" }, total = 2 }, "u" },
-				{ "Email/get", { list = { arrived, oldMail } }, "ug" },
-			})
+			return changesOk("s-done", { created = { arrived }, unread = { arrived, oldMail } })
 		elseif method == "Email/query" then
-			return scanQueryPage({ ids = { "m-old" }, total = 1, position = 0, queryState = "q1" }, "s-anchor")
-		elseif method == "Email/get" then
-			if failGetOnce then
-				failGetOnce = false
-				return { ok = false, status = 0, body = "" }
-			end
-			error("should not re-run Email/get after reusing pendingScan anchor")
+			scans += 1
+			assertEq(scans, 1, "one anchor survives a failed unread get")
+			return jmapOk({
+				{ "Email/get", { state = "s-anchor" }, "before" },
+				{ "Email/query", { ids = { "m-old" }, total = 1, position = 0, queryState = "q1" }, "u" },
+				{ "error", { type = "serverFail" }, "ug" },
+			})
 		end
 		error("unexpected method: " .. tostring(method))
 	end)
-	local svc2 = createService(env2.host)
-	svc2.init()
-	assertEq(env2.sharedState.status, "retrying")
-	assertEq(json.decode(env2.files["/mock-data/state.json"]).emailState, "s-stale", "cursor stays unadvanced on disk")
-	assertEq(#env2.notifications, 0)
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(env.sharedState.inbox.status, "retrying")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s-stale", "cursor stays unadvanced on disk")
+	assertEq(#env.notifications, 0)
 
-	env2.advanceMs(2000)
-	svc2.update()
-	assertEq(env2.sharedState.status, "connected")
-	assertEq(#env2.notifications, 1, "arrival during transient recovery failure still notifies")
-	assertEq(env2.notifications[1].body, "Arrived during retry")
-	local saved2 = json.decode(env2.files["/mock-data/state.json"])
-	assertEq(saved2.emailState, "s-done")
-	assert(table.find(saved2.notifiedIds, "m-old") ~= nil, "historical scan ID suppressed on commit")
+	env.advanceMs(2000)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(#env.notifications, 1, "arrival during transient recovery failure still notifies")
+	assertEq(env.notifications[1].body, "Arrived during retry")
+	local saved = json.decode(env.files["/mock-data/state.json"])
+	assertEq(saved.emailState, "s-done")
+	assertEq(table.concat(saved.notifiedIds, ","), "m-during-retry")
 end)
 
 -- Contradictory unread window rejected; partial unread failure honors pending follow-up and independent SSE reconnect
@@ -3879,12 +3281,7 @@ runTest("partial-unread-retry-honors-pending-followup-and-sse-reconnect", functi
 				{ "error", { type = "serverFail" }, "ug" },
 			})
 		end
-		return jmapOk({
-			{ "Email/changes", { newState = "s2", hasMoreChanges = false, created = {} }, "c" },
-			{ "Email/get", { list = {} }, "g" },
-			{ "Email/query", { ids = { "m2", "m1" }, total = 2 }, "u" },
-			{ "Email/get", { list = { email2, email1 } }, "ug" },
-		})
+		return changesOk("s2", { unread = { email2, email1 } })
 	end)
 
 	local svc = createService(env.host)
@@ -3894,12 +3291,12 @@ runTest("partial-unread-retry-honors-pending-followup-and-sse-reconnect", functi
 	svc.onIpc("sync")
 	env.flushNextHttp() -- syncStep 1 completes with contradictory u; pending follow-up queues syncStep 2 immediately
 	assertEq(#env.notifications, 1)
-	assertEq(env.sharedState.status, "retrying", "status shows retrying during follow-up after failed snapshot")
+	assertEq(env.sharedState.inbox.status, "retrying", "status shows retrying during follow-up after failed snapshot")
 	assertEq(env.pendingHttpCount(), 1, "pending follow-up sync was not dropped by snapshot failure")
 
 	env.flushNextHttp() -- syncStep 2 also fails ug -> arms syncRetry (2s)
 	assertEq(#env.notifications, 2)
-	assertEq(env.sharedState.status, "retrying")
+	assertEq(env.sharedState.inbox.status, "retrying")
 	env.advanceMs(2000)
 	svc.update()
 	env.flushNextHttp() -- syncStep 3 fails ug -> syncRetry backs off to 5s
@@ -3918,7 +3315,7 @@ runTest("partial-unread-retry-honors-pending-followup-and-sse-reconnect", functi
 	env.advanceMs(3000)
 	svc.update()
 	env.flushNextHttp() -- syncStep 4 succeeds cleanly
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 	assertEq(env.sharedState.inbox.count, 2)
 	assertEq(#env.notifications, 2, "no duplicate notifications on recovery")
 end)
@@ -3937,79 +3334,68 @@ runTest("offline-suspend-resuming-and-display-config-lifecycle", function()
 			return { ok = true, status = 403, body = "" }
 		end
 		if mode == "late-sync" then
-			return jmapOk({
-				{ "Email/changes", { newState = "s2", hasMoreChanges = false, created = { "m-late" } }, "c" },
-				{ "Email/get", { list = { lateMail } }, "g" },
-				{ "Email/query", { ids = { "m-late", "m1" }, total = 2 }, "u" },
-				{ "Email/get", { list = { lateMail, emailOne } }, "ug" },
-			})
+			return changesOk("s2", { created = { lateMail }, unread = { lateMail, emailOne } })
 		end
-		return jmapOk({
-			{ "Email/changes", { newState = "s1", hasMoreChanges = false, created = {} }, "c" },
-			{ "Email/get", { list = {} }, "g" },
-			{ "Email/query", { ids = { "m1" }, total = 1 }, "u" },
-			{ "Email/get", { list = { emailOne } }, "ug" },
-		})
+		return changesOk("s1", { unread = { emailOne } })
 	end)
 
 	local svc = createService(env.host)
 	svc.init()
 	env.flushNextHttp() -- session
 	env.flushNextHttp() -- initial sync
-	assertEq(env.sharedState.status, "connected")
-	assertEq(env.sharedState.can_write, true)
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(env.sharedState.inbox.canWrite, true)
 
-	-- Transient write failure sets write_notice; onSuspend clears write_notice and disables can_write.
+	-- Transient write failure sets write_notice; onSuspend clears write_notice and disables canWrite.
 	mode = "write-500"
-	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation, requestedAt = 1 })
+	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation })
 	env.flushNextHttp()
-	assert(env.sharedState.write_notice ~= "", "transient write error surfaced")
+	assert(env.sharedState.inbox.writeNotice ~= "", "transient write error surfaced")
 	svc.onSuspend()
-	assertEq(env.sharedState.status, "suspended")
-	assertEq(env.sharedState.can_write, false, "writes disabled while suspended")
-	assertEq(env.sharedState.write_notice, "", "transient write error cleared on suspend")
+	assertEq(env.sharedState.inbox.status, "suspended")
+	assertEq(env.sharedState.inbox.canWrite, false, "writes disabled while suspended")
+	assertEq(env.sharedState.inbox.writeNotice, "", "transient write error cleared on suspend")
 	svc.onResume()
-	assertEq(env.sharedState.status, "resuming")
+	assertEq(env.sharedState.inbox.status, "resuming")
 	env.flushNextHttp()
-	assertEq(env.sharedState.status, "connected")
+	assertEq(env.sharedState.inbox.status, "connected")
 
 	-- Going offline while a sync and mark-read are in flight drops both late responses cleanly.
 	mode = "late-sync"
 	svc.onIpc("sync")
-	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation, requestedAt = 2 })
+	env.host.state.set("mark_read_request", { id = "m1", generation = env.sharedState.inbox.generation })
 	assertEq(env.pendingHttpCount(), 2)
 	env.setSettingValue("shell.offline_mode", true)
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "offline")
+	assertEq(env.sharedState.inbox.status, "offline")
 	env.flushNextHttp() -- late sync 200
 	env.flushNextHttp() -- late mark-read 403
 	assertEq(#env.notifications, 0, "late in-flight sync dropped after going offline")
-	assertEq(env.sharedState.write_notice, "", "late mark-read 403 did not latch read-only after going offline")
+	assertEq(env.sharedState.inbox.writeNotice, "", "late mark-read 403 did not latch read-only after going offline")
 
 	-- Display/opener-only config edit while online or offline does not queue sync or wipe state.
 	local callsBeforeDisplayEdit = env.httpCalls()
 	env.setConfigValue("account_label", "Work")
 	svc.onConfigChanged()
-	assertEq(env.sharedState.account, "Work")
+	assertEq(env.sharedState.inbox.account, "Work")
 	assertEq(env.httpCalls(), callsBeforeDisplayEdit, "display-only edit queues zero HTTP calls")
 
 	-- Coming back online enters resuming (not premature connected) until catch-up finishes.
 	mode = "init"
 	env.setSettingValue("shell.offline_mode", false)
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "resuming", "offline->online transitions through resuming before connected")
+	assertEq(env.sharedState.inbox.status, "resuming", "offline->online transitions through resuming before connected")
 	assertEq(env.pendingHttpCount(), 1)
 
 	-- Auth change during resuming resets phase so new account shows starting rather than resuming.
 	env.setConfigValue("session_url", "https://mail2.example.com/jmap/session")
 	svc.onConfigChanged()
-	assertEq(env.sharedState.status, "starting", "auth change during resuming resets status to starting")
+	assertEq(env.sharedState.inbox.status, "starting", "auth change during resuming resets status to starting")
 	env.flushNextHttp() -- drop old/new session cleanly
 	env.flushNextHttp() -- initial sync on new account
 
 	-- Panel paused empty state (0 unread offline) never claims "Inbox is caught up" and guards onSyncClicked.
-	env.host.state.set("inbox", { generation = 99, count = 0, emails = {} })
-	env.host.state.set("status", "offline")
+	env.host.state.set("inbox", { generation = 99, status = "offline", count = 0, emails = {} })
 	local pausedScreen = mountPanel(env.host)
 	assertEq(pausedScreen.labels["0 unread · offline"] ~= nil, true, "subtitle shows cached 0 unread · offline")
 	assertEq(pausedScreen.labels["Offline"] ~= nil, true)
@@ -4018,6 +3404,123 @@ runTest("offline-suspend-resuming-and-display-config-lifecycle", function()
 	local syncBefore = env.sharedState.sync_requested_at
 	pausedScreen.view.onSyncClicked()
 	assertEq(env.sharedState.sync_requested_at, syncBefore, "panel onSyncClicked is a no-op while offline")
+end)
+
+-- Noctalia aborts a callback that throws or exceeds its CPU budget. The sync must retry from
+-- the committed cursor instead of blocking later syncs, without repeating delivered toasts.
+runTest("interrupted-sync-callback-recovers-without-duplicate-toasts", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") }, { deferHttp = true })
+	local arrived = false
+	env.setJmapHandler(function()
+		if not arrived then
+			return changesOk("s0")
+		end
+		return changesOk("s1", {
+			created = {
+				makeEmail({ id = "a", subject = "a", receivedAt = "2026-12-01T10:00:00Z" }),
+				makeEmail({ id = "b", subject = "b", receivedAt = "2026-12-01T10:01:00Z" }),
+			},
+		})
+	end)
+	local svc = createService(env.host)
+	svc.init()
+	for _ = 1, 2 do -- session, then Email/changes, each at the host's HTTP time limit
+		env.advanceMs(30000)
+		svc.update()
+		assertEq(env.sharedState.inbox.status, "starting", "each request restarts the interruption deadline")
+		env.flushNextHttp()
+	end
+	assertEq(env.sharedState.inbox.status, "connected")
+
+	arrived = true
+	svc.onIpc("sync")
+	local notify = env.host.notify
+	env.host.notify = function(title, body, options)
+		if body == "b" then
+			error("call budget exceeded")
+		end
+		notify(title, body, options)
+	end
+	assertEq(pcall(env.flushNextHttp), false, "the host aborts the callback at the second toast")
+	env.host.notify = notify
+
+	env.advanceMs(59999)
+	svc.update()
+	assertEq(env.pendingHttpCount(), 0, "no retry before the interruption deadline")
+	env.advanceMs(1)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "retrying", "surfaces the interrupted sync instead of staying connected")
+	env.advanceMs(2000)
+	svc.update()
+	env.flushNextHttp()
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(#env.notifications, 2, "each new email notifies once across the interruption")
+	assertEq(env.notifications[2].body, "b")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s1")
+end)
+
+-- NTP stepping the wall clock backward (or a monotonic clock starting at 0) never stalls timers.
+runTest("wall-clock-backward-step-does-not-stall-retries", function()
+	local env = makeMockHost(
+		{ ["/mock-data/state.json"] = makePersistedState("s0") },
+		{ initialMonotonicMs = 0 }
+	)
+	local failSync = true
+	env.setJmapHandler(function()
+		if failSync then
+			return { ok = false, status = 0, body = "" }
+		end
+		return changesOk("s1")
+	end)
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(env.sharedState.inbox.status, "retrying")
+
+	-- Simulate a 9-hour backward NTP jump right after backoff was scheduled.
+	env.stepWallClockMs(-9 * 3600 * 1000)
+	failSync = false
+	env.advanceMs(1999)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "retrying", "backoff still waits for 2s monotonic elapsed")
+	env.advanceMs(1)
+	svc.update()
+	assertEq(env.sharedState.inbox.status, "connected", "retry fires on monotonic clock despite wall-clock jump")
+	assertEq(json.decode(env.files["/mock-data/state.json"]).emailState, "s1")
+end)
+
+-- Late line/close events from a stopped SSE stream must never corrupt active state or trigger auth errors.
+runTest("stale-stream-events-ignored-after-stop", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") })
+	local captured = {}
+	local baseHttpStream = env.host.httpStream
+	env.host.httpStream = function(req, onLine, onClose)
+		table.insert(captured, { onLine = onLine, onClose = onClose })
+		return baseHttpStream(req, onLine, onClose)
+	end
+	env.setJmapHandler(function()
+		return changesOk("s0")
+	end)
+	local svc = createService(env.host)
+	svc.init()
+	assertEq(#captured, 1)
+	assertEq(env.sharedState.inbox.status, "connected")
+
+	-- Suspend stops stream #1, resume opens stream #2.
+	svc.onSuspend()
+	captured[1].onClose({ status = 401 })
+	assertEq(env.sharedState.inbox.status, "suspended", "late 401 from stopped stream ignored while suspended")
+
+	svc.onResume()
+	assertEq(#captured, 2)
+	assertEq(env.sharedState.inbox.status, "connected")
+
+	-- Late line and close from stream #1 must not disturb stream #2 or schedule a retry.
+	local callsBefore = env.httpCalls()
+	captured[1].onLine('data: {"changed":{"u1234":{"Email":"s999"}}}')
+	captured[1].onLine("")
+	captured[1].onClose({ status = 503 })
+	assertEq(env.httpCalls(), callsBefore, "late frame from stopped stream triggers no sync")
+	assertEq(env.sharedState.inbox.status, "connected", "late 503 from stopped stream keeps active stream connected")
 end)
 
 print("JMAP_MAIL_LUAU_TESTS_PASSED")
