@@ -907,6 +907,51 @@ runTest("suspend-resume-and-fallback-full-sync", function()
 	assertEq(opens2, 2, "SSE reopened after resume")
 end)
 
+-- A connection that died during suspend fails every request after 30 s and returns to Noctalia's
+-- shared libcurl pool with a refreshed idle timestamp. Retries must leave a >118 s idle gap with
+-- no SSE stream open so libcurl replaces the dead connection, while preserving cached mail and cursor.
+runTest("resume-retries-let-libcurl-replace-a-dead-connection", function()
+	local env = makeMockHost({ ["/mock-data/state.json"] = makePersistedState("s0") }, { deferHttp = true })
+	local svc = createService(env.host)
+	local cached = makeEmail({ id = "old", subject = "Cached" })
+	svc.init()
+	env.flushNextHttp() -- session
+	env.flushNextHttp(changesOk("s1", { unread = { cached } }))
+	svc.onSuspend()
+	svc.onResume()
+
+	local idleSeconds = 0
+	for _ = 1, 10 do
+		env.advanceMs(30000)
+		env.flushNextHttp({ ok = false, status = 0, body = "" })
+		assertEq(env.sharedState.inbox.status, "retrying")
+		assertEq(env.sharedState.inbox.count, 1, "cached unread count preserved while retrying")
+		assertEq(env.sharedState.inbox.emails[1].id, "old", "cached unread preview preserved while retrying")
+		assertEq(env.getStream(), nil, "no stream keeps the dead connection in use")
+		idleSeconds = 0
+		while env.pendingHttpCount() == 0 do
+			env.advanceMs(1000)
+			idleSeconds += 1
+			svc.update()
+		end
+		if idleSeconds > 118 then
+			break
+		end
+	end
+	assert(idleSeconds > 118, "retries never left the connection idle for over 118 s")
+
+	env.setJmapHandler(function(method, payload)
+		assertEq(method, "Email/changes")
+		assertEq(payload.methodCalls[1][2].sinceState, "s1", "saved cursor preserved across stale-connection retries")
+		return changesOk("s2", { created = { makeEmail({ id = "new", subject = "Arrived" }) } })
+	end)
+	env.flushNextHttp()
+	assertEq(env.sharedState.inbox.status, "connected")
+	assertEq(env.sharedState.inbox.statusDetail, "")
+	assertEq(#env.notifications, 1, "new arrival notifies once on recovery")
+	assertEq(env.streamStats(), 2, "SSE reopens after catch-up recovery")
+end)
+
 -- Configured token_file that is missing or whitespace retries cleanly without falling back to api_token
 runTest("missing-or-whitespace-token-file-retries", function()
 	local env = makeMockHost({}, { tokenFileContent = false, config = { api_token = "ignored-fallback" } })

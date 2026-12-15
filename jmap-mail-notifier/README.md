@@ -156,11 +156,11 @@ noctalia msg plugin jungbl33/jmap-mail-notifier:jmap-notify all sync
 
 ### Troubleshooting
 
-Hover over the bar widget or open the panel to see the current error. Failed syncs retry automatically with backoff up to 60 seconds; right-click the widget to retry immediately.
+Hover over the bar widget or open the panel to see the current error. Failed syncs retry automatically with backoff up to two minutes; right-click the widget to retry immediately.
 
 | Message | What to check |
 | --- | --- |
-| `network error` | Server reachability and that its TLS certificate is trusted by your system. |
+| `network error` | Server reachability and that its TLS certificate is trusted by your system. After suspend, Noctalia may keep reusing a connection that died during sleep; syncing recovers on its own within about six minutes (a manual retry restarts that wait), or right away if you restart Noctalia. |
 | `Server redirected` | Replace `/.well-known/jmap` with the final `https://` session endpoint (see **Session URL** above). |
 | `Authentication rejected` | Token or app password validity and that **Authentication** (`bearer` vs `basic`) matches your server. |
 | `token file unavailable` | File exists, is readable by your user, and has a non-blank first line. |

@@ -8,7 +8,12 @@ local MAX_FOLLOW_UP_SYNCS = 10
 local HTTP_TIMEOUT_MS = 60000
 local SSE_PING_SECONDS = 300
 local SSE_IDLE_MS = (SSE_PING_SECONDS + 60) * 1000
-local BACKOFF_SECONDS = { 2, 5, 15, 30, 60 }
+-- The final delay must exceed 118 s. Noctalia shares one HTTP/2 connection per
+-- host, and a 30 s request timeout only closes the stream while resetting the
+-- connection's idle age. If NAT dropped the session during suspend, libcurl
+-- replaces the dead connection only after 118 s idle (otherwise every retry
+-- keeps reusing it until the kernel's ~15 min tcp_retries2 limit).
+local BACKOFF_SECONDS = { 2, 5, 15, 30, 120 }
 local READ_ONLY_NOTICE = "Read-only credentials — Mark as read is unavailable"
 
 local function validSecret(mode, token)
