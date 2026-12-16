@@ -68,7 +68,7 @@ function M.createPanel(host, ui, panel, protocol)
 			subtitle = if status == "offline" then "Sync paused while offline mode is enabled" else "Sync paused"
 		elseif status == "retrying" and detail ~= "" then
 			glyph, glyphColor = "alert-circle", "error"
-			title, subtitle = "Connection failed", detail
+			title, subtitle = "Sync failed", detail
 			showSettings = true
 		elseif inbox.count == nil or status == "resuming" then
 			glyph, title = "refresh", "Syncing inbox…"

@@ -489,7 +489,8 @@ function M.createService(host, protocol, nowMs)
 		-- Each sequential sync request gets a fresh deadline. A timed-out sync
 		-- and each independent write lose ownership of their late response.
 		local operation = mark or runtime.sync
-		operation.deadline = readNowMs() + HTTP_TIMEOUT_MS
+		local startedAt = readNowMs()
+		operation.deadline = startedAt + HTTP_TIMEOUT_MS
 		local accepted = host.http(req, function(res)
 			local current = if mark then runtime.markingIds[mark.id] else runtime.sync
 			if current ~= operation then
@@ -498,7 +499,10 @@ function M.createService(host, protocol, nowMs)
 			local status = res.status
 			if not res.ok then
 				-- Status 0 indicates an accepted request that failed in transit.
-				onDone(nil, "network error", 0)
+				-- Noctalia omits the curl error code, so elapsed time distinguishes
+				-- instant DNS/TLS errors from ~30 s dead-socket timeouts.
+				local elapsed = math.max(0, readNowMs() - startedAt) / 1000
+				onDone(nil, string.format("network error after %.1fs", elapsed), 0)
 			elseif status == 401 or (status == 403 and not mark) then
 				handleAuthRejected(status)
 			elseif status == 301 or status == 302 or status == 303 or status == 307 or status == 308 then

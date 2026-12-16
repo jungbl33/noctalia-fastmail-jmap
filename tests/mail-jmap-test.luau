@@ -762,7 +762,7 @@ runTest("onboarding-errors-surface-reason-and-settings-action", function()
 	assertEq(env.sharedState.inbox.status, "retrying", "302 enters retrying")
 	assert(string.find(env.sharedState.inbox.statusDetail, "302", 1, true) ~= nil, "surfaces 302 redirect hint")
 	local screen = mountPanel(env.host)
-	assert(screen.text["Connection failed"], "panel surfaces Connection failed on onboarding error")
+	assert(screen.text["Sync failed"], "panel surfaces Sync failed on onboarding error")
 	assert(screen.text[env.sharedState.inbox.statusDetail], "panel displays exact status detail reason")
 	assert(screen.namedClicks["onOpenSettingsClicked"], "panel offers Open settings on connection error")
 
@@ -925,6 +925,11 @@ runTest("resume-retries-let-libcurl-replace-a-dead-connection", function()
 		env.advanceMs(30000)
 		env.flushNextHttp({ ok = false, status = 0, body = "" })
 		assertEq(env.sharedState.inbox.status, "retrying")
+		assertEq(
+			env.sharedState.inbox.statusDetail,
+			"changes: network error after 30.0s",
+			"reports elapsed time to distinguish dead-socket timeouts from instant failures"
+		)
 		assertEq(env.sharedState.inbox.count, 1, "cached unread count preserved while retrying")
 		assertEq(env.sharedState.inbox.emails[1].id, "old", "cached unread preview preserved while retrying")
 		assertEq(env.getStream(), nil, "no stream keeps the dead connection in use")
